@@ -1,0 +1,11 @@
+[
+  {
+    "at": "08:00",
+    "days": "weekdays",
+    "prompt": "Give me a short morning briefing: the date, and anything in my memory that matters today."
+  },
+  {
+    "at": "18:30",
+    "prompt": "Remind me to review what I worked on today."
+  }
+]

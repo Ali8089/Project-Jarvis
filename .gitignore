@@ -1,0 +1,28 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+
+# Jarvis local state
+.chrome-profile/
+recipes.json
+audit.log
+memory.db
+memory.lance/
+.token
+schedule.json
+voices/
+
+consent.json
+tmp/
+*.bak
+
+# uiautomation debug log
+@AutomationLog.txt
+
+# downloaded programs
+vendor/
+reminders.json
+mcp_cache/
+
+android/out/
