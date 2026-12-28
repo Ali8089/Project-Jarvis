@@ -101,3 +101,7 @@ The others are `test_units.py`, `test_quick.py`, `test_mcp.py`, `test_voice_fixe
 - The phone app has no notifications when it is closed, and no wake word.
 - WhatsApp calls are unfinished.
 - The Google, Microsoft, Telegram and Canvas connections have not been tried with real accounts.
+
+## Licence
+
+MIT. See [LICENSE](LICENSE). The bundled Rajdhani font has its own licence, in `jarvis/ui/font-license.txt`.
