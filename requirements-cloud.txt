@@ -1,0 +1,6 @@
+# what the server loads (see JARVIS_LITE in jarvis/memory.py: no embedding model and no vector database there)
+openai>=1.0
+ddgs>=9
+numpy>=2
+pypdf>=5
+cryptography>=3.1

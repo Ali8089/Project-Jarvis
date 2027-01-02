@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -62,6 +63,10 @@ def refused(name: str) -> str:
     if only is not None and name not in only:
         return f"ERROR[WORKER]: {name} is not one of this worker's tools; do the task with the ones you have"
     if not in_background() or name in BACKGROUND_TOOLS or name not in _TOOL_MAP:
+        return ""
+    if getattr(CALLER, "asks", False) and _TOOL_MAP[name].tier == "mcp":
+        return ""  # mail and calendar: this job can wait for the owner's yes before it sends
+    if name in ("remind", "goal", "move_task") and only is not None:  # a server job (no worker is given it): the owner asked by message
         return ""
     if name in _SCREEN_TOOLS:
         return (f"ERROR[BACKGROUND]: {name} uses the user's screen; in the background use the web, files and "
@@ -386,7 +391,16 @@ def _focus_window_tool(args: dict) -> str:
             "to the front. Do NOT retry with other names — tell the user to click it once.")
 
 
+def _my_tool(a):
+    from . import forge
+
+    return forge.use(str(a.get("name", "")), a.get("args"))
+
+
 TOOLS = [
+    Tool(name="my_tool", description="Run a tool you made and the user approved. No name: lists them.",
+         schema={"type": "object", "properties": {"name": {"type": "string"}, "args": {"type": "object"}},
+                 "required": []}, tier="read", run=_my_tool),
     Tool(
         name="list_files",
         description="List the files and folders inside a folder. Paths are relative to the workspace root.",
@@ -678,7 +692,7 @@ TOOLS = [
     ),
     Tool(
         name="remember",
-        description="Save a fact about the user worth keeping for later, e.g. 'the user prefers tea over coffee'. Use when the user tells you something about themselves, their preferences, or their projects.",
+        description="Save a fact about the user worth keeping for later, e.g. 'Sam prefers tea over coffee'. Use when the user tells you something about themselves, their preferences, or their projects.",
         schema={
             "type": "object",
             "properties": {"text": {"type": "string", "description": "The fact to remember, one clear sentence"}},
@@ -742,7 +756,7 @@ TOOLS = [
         ),
         schema={
             "type": "object",
-            "properties": {"query": {"type": "string", "description": "What to search, e.g. 'song title and artist'"}},
+            "properties": {"query": {"type": "string", "description": "What to search, e.g. 'Payphone Maroon 5'"}},
             "required": ["query"],
         },
         tier="act",
@@ -760,7 +774,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "window": {"type": "string", "description": "Window title or pid, e.g. 'File Explorer'"},
-                "row": {"type": "string", "description": "Text identifying the row, e.g. 'Sam Lee' or 'About You'"},
+                "row": {"type": "string", "description": "Text identifying the row, e.g. 'Sam Raza' or 'About You'"},
                 "kind": {"type": "string", "description": "Optional row type to prefer, e.g. 'song'"},
             },
             "required": ["window", "row"],
@@ -887,9 +901,49 @@ TOOLS = [
 _SCHEMAS_CACHE = None
 
 
+# Connected services: their long tool lists (20,000 tokens, 0.2 s on every step) are sent only when they come up.
+# Jarvis's own tools are always sent: hiding those made it improvise with PowerShell (28 Dec).
+GROUPS = {
+    "gmail": ("the user's Gmail", r"g?mails?|e-?mails?|inbox|drafts?|unread|newsletter"),
+    "gcalendar": ("their Google Calendar", r"calendars?|events?|meetings?|schedules?d?|appointments?|agenda|free (?:time|slot)|invite"),
+    "gdrive": ("their Google Drive", r"(?:google )?drive|google (?:docs?|sheets?|slides?)|shared (?:files?|folders?)"),
+    "m365": ("their Microsoft 365 mail and calendar", r"outlook|office 365|microsoft 365|onedrive|e-?mails?|inbox|calendar|meetings?"),
+    "telegram": ("their Telegram", r"telegram"),
+    "excel": ("making and editing Excel files", r"excel|spread ?sheets?|xlsx?|csv|pivot|workbooks?|sheets?|tables?|charts?"),
+    "paper": ("finding research papers", r"papers?|arxiv|journals?|citations?|literature|scholarly|academic|studies|study"),
+}
+_OPENED: dict = {}  # service -> when it last came up (a conversation goes on about the same thing)
+
+
+def _group(name: str) -> str:
+    server = name.partition("__")[0] if "__" in name else ""
+    return server if server in GROUPS else ""
+
+
+def came_up(text: str) -> None:
+    """The user's words name a service: its tools are sent from now on, for a while."""
+    for server, (_, words) in GROUPS.items():
+        if re.search(rf"\b(?:{words})\b", text or "", re.I):
+            _OPENED[server] = time.time()
+
+
+def by_service(text: str) -> bool:
+    """Is this answered by a connected service (Gmail...), with nothing to look at on the screen or in the browser?"""
+    return any(re.search(rf"\b(?:{words})\b", text or "", re.I) and any(_group(t.name) == server for t in TOOLS)
+               for server, (_, words) in GROUPS.items() if server in ("gmail", "gcalendar", "gdrive", "m365", "telegram")) \
+        and not re.search(r"\b(?:click|press|tab|page|window|screen|browser|chrome|ego|website|this|open)\b", text, re.I)
+
+
+def _open_service(a: dict) -> str:
+    server = str(a.get("service", "")).lower()
+    if not any(_group(t.name) == server for t in TOOLS):
+        return f"ERROR: {server} is not connected."
+    _OPENED[server] = time.time()
+    return f"its tools ({', '.join(t.name for t in TOOLS if _group(t.name) == server)}) are in your list from the next step on"
+
+
 def schemas():
-    """Tool schemas for the model. All of them are sent: limiting them was tried on 2026-12-28 and made
-    Jarvis improvise with PowerShell. Worth another look only if there are ever a hundred or more."""
+    """Tool schemas for the model: Jarvis's own, and those of the connected services that came up."""
     from . import mode as _jmode
 
     chosen = TOOLS
@@ -898,6 +952,8 @@ def schemas():
     only = getattr(CALLER, "only", None)
     if only is not None:
         chosen = [t for t in TOOLS if t.name in only]
+    else:
+        chosen = [t for t in chosen if not _group(t.name) or time.time() - _OPENED.get(_group(t.name), 0) < 900]
     return [
         {"type": "function", "function": {"name": t.name, "description": t.description,
                                           "parameters": _with_done(t.schema) if t.tier == "act" else t.schema}}
@@ -911,7 +967,7 @@ DONE_FIELD = "done_answer"
 _DONE_SCHEMA = {"type": "string", "description": (
     "Set ONLY if, once this reply's calls succeed, NOTHING the user asked for is left. Not after just searching, "
     "opening a page or app, or reading, when the user asked for more (\"search X and apply\" is not done after "
-    "the search). Then: the short spoken answer, e.g. 'Sent it to Daniel.' Otherwise leave it out.")}
+    "the search). Then: the short spoken answer, e.g. 'Sent it to Usman.' Otherwise leave it out.")}
 
 
 def _with_done(schema: dict) -> dict:
@@ -1040,6 +1096,10 @@ def _research(fn_name):
         if fn_name == "search":
             return research.search(str(a.get("query", "")))
         if fn_name == "read_pdf":
+            source = str(a.get("source", "")).strip()
+            only = getattr(CALLER, "only", None)
+            if only is not None and "read_file" not in only and _public_address(source):
+                return "ERROR: you can read a PDF from a public web address only."
             return research.read_pdf(str(a.get("source", "")), str(a.get("pages", "") or ""))
         if fn_name == "note":
             return research.note(a.get("fact", ""), a.get("source", ""), a.get("quote", ""))
@@ -1084,17 +1144,110 @@ WORK_TOOLS += [
          schema={"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
          tier="make", run=_profile_tool("save")),
 ]
+def _read_outside() -> bool:
+    from . import brain
+
+    return bool(getattr(brain._REQUEST, "tainted", False))
+
+
+def _make_tool(a):
+    from . import forge
+
+    return forge.propose_tool(a.get("name", ""), a.get("description", ""), str(a.get("code", "")), a.get("why", ""),
+                              a.get("what_it_does", ""), a.get("example"), _read_outside())
+
+
+def _fix_own_code(a):
+    from . import forge
+
+    return forge.propose_fix(a.get("file", ""), str(a.get("old", "")), str(a.get("new", "")), a.get("why", ""),
+                             a.get("what_it_does", ""), _read_outside())
+
+
+def _read_own_code(a):
+    from . import forge
+
+    return forge.read_editable(str(a.get("file", "")))
+
+
+def _public_address(url: str) -> str:
+    """'' when the address is an ordinary page on the internet, else why it is not read."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.hostname or parts.username or parts.password:
+        return "only an ordinary http(s) page address can be read"
+    try:
+        found = {info[4][0] for info in socket.getaddrinfo(parts.hostname, None)}
+    except OSError:
+        return "that address does not exist"
+    if any(not ipaddress.ip_address(ip.split("%")[0]).is_global for ip in found):
+        return "that address is on this computer or a private network, which is not read"
+    return ""
+
+
+def _read_page(a):
+    from . import research, web
+
+    url = str(a.get("url", "")).strip()
+    why = _public_address(url)
+    if why:
+        return f"ERROR: {why}."
+    got = web.fetch_many([url], str(a.get("find", "")), 12000)[0]
+    if getattr(CALLER, "only", None) is not None and len(got.get("text") or "") < 300 and not web.PLAIN:
+        # a worker's page that shows nothing without a browser: Ego's signed-out profile, never the owner's
+        from . import clean_browser
+
+        ended, text = clean_browser.read(url)
+        if text and not _public_address(ended):
+            got = {"text": text[:12000], "error": ""}
+    if got.get("error"):
+        return f"ERROR: could not read the page ({got['error']}). Use the search extracts, or another source."
+    research.remember(url, got["text"])  # it counts as read, so it can be cited
+    return got["text"] or "ERROR: the page had no readable text."
+
+
 def _delegate(a):
     from . import workers
     return workers.run(a.get("jobs"))
 
 
 WORK_TOOLS += [
+    Tool(name="read_page", description="Read a web page by its address (no browser opens). 'find' keeps the parts "
+                                       "about those words.",
+         schema={"type": "object", "properties": {"url": {"type": "string"}, "find": {"type": "string"}},
+                 "required": ["url"]}, tier="read", run=_read_page),
+    Tool(name="make_tool", description="Propose a new tool of your own, when a kind of calculation or text handling "
+                                       "will come up again. 'code' is Python with run(args) returning text; it can "
+                                       "only compute from args (no files, internet, programs or classes). Nothing "
+                                       "runs until the user approves it in the app. why and what_it_does: plain words "
+                                       "for a non-programmer.",
+         schema={"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"},
+                 "code": {"type": "string"}, "why": {"type": "string"}, "what_it_does": {"type": "string"},
+                 "example": {"type": "object", "description": "args to try it with"}},
+                 "required": ["name", "description", "code", "why", "what_it_does", "example"]}, tier="read",
+         run=_make_tool),
+    Tool(name="read_own_code", description="Read one of the files you are allowed to fix (jarvis/plain.py, "
+                                           "documents.py, docbuilder.py, render.py, latency.py). No other code of "
+                                           "yours can be read.",
+         schema={"type": "object", "properties": {"file": {"type": "string"}}, "required": ["file"]}, tier="read",
+         run=_read_own_code),
+    Tool(name="fix_own_code", description="Propose a fix for a bug in your own code: replace the exact text 'old' "
+                                          "with 'new' in one of jarvis/plain.py, documents.py, docbuilder.py, "
+                                          "render.py, latency.py. Every other file is locked: report its bugs to the "
+                                          "user instead. Nothing changes until the user approves it in the app.",
+         schema={"type": "object", "properties": {"file": {"type": "string"}, "old": {"type": "string"},
+                 "new": {"type": "string"}, "why": {"type": "string"}, "what_it_does": {"type": "string"}},
+                 "required": ["file", "old", "new", "why", "what_it_does"]}, tier="read", run=_fix_own_code),
     Tool(name="delegate", description="For a BIG job with separate parts only: give up to 4 parts to workers that run at "
-                                      "once, each with just the tools you name (web_search, read_pdf, run_browser_plan, "
-                                      "browser_read, read_file, list_files, compute, write_document, note, "
-                                      "check_citations, recall). Do it yourself when that is as fast or the part is "
-                                      "small or critical. Each task must say everything the worker needs.",
+                                      "once. Call it once, with every part. Each worker can search and read the web, "
+                                      "or (if you name read_file/list_files instead) read files - never both; also "
+                                      "compute, write_document, note. Workers have no terminal, screen or browser "
+                                      "clicks: do those yourself and put the output in the worker's task. Do the job "
+                                      "yourself when that is as fast. Each task must say everything the worker needs. "
+                                      "Afterwards use their findings; do not research the same things again.",
          schema={"type": "object", "properties": {"jobs": {"type": "array", "items": {
              "type": "object", "properties": {"task": {"type": "string"},
                                               "tools": {"type": "array", "items": {"type": "string"}}},
@@ -1112,20 +1265,71 @@ def _remind(args: dict) -> str:
         return reminders.listing()
     if action == "cancel":
         return reminders.cancel(str(args.get("id", "")))
+    where = str(args.get("where", "")).lower()
+    if not args.get("run"):  # it rings in one place, which only the user can say
+        from . import brain
+        said = str(getattr(brain._REQUEST, "asked", "") or "")
+        named = [p for p, words in (("phone", r"phone|mobile|cell|android"), ("laptop", r"laptop|computer|pc|desktop|here"))
+                 if re.search(rf"\b(?:{words})\b", said, re.I)]
+        if where not in ("phone", "laptop") or where not in named:
+            if len(named) != 1:
+                return ("NOT saved: the user has not said where it should ring. Ask them exactly this and stop: "
+                        "\"On your phone or on your laptop?\"")
+            where = named[0]
+        if config.CLOUD and where == "laptop":
+            from . import tasks
+            tasks.ENGINE.link.send("remind", {k: args.get(k) for k in ("text", "at", "in_minutes", "repeat")})
+            return "handed to the laptop, which will ring" + ("" if tasks.ENGINE.link.on() else " once it is back on (it is off now)")
     return reminders.add(args.get("text", ""), args.get("at", ""), args.get("in_minutes"),
-                         args.get("repeat", "none"), args.get("run", False))
+                         args.get("repeat", "none"), args.get("run", False), where=where or "laptop")
 
 
 TOOLS.append(Tool(name="remind", description=(
     "Reminders and scheduled tasks (\"remind me at 6\", \"every weekday at 9 check my mail\"). action add|list|cancel. "
     "For add: text, then at (YYYY-MM-DD HH:MM, local) or in_minutes; repeat none|daily|weekdays|weekly; run true means "
-    "Jarvis carries the text out as a task instead of just saying it. They fire only while Jarvis is running."),
+    "Jarvis carries the text out as a task instead of just saying it. An alarm or reminder rings in ONE place: where = phone or "
+    "laptop, as the user said. If they did not say, ask \"On your phone or on your laptop?\" before calling this. Never make it "
+    "repeat unless they said so; a clock time without a day is the next time it is that time (9:30 said at 21:29 is 21:30)."),
     schema={"type": "object", "properties": {
         "action": {"type": "string", "enum": ["add", "list", "cancel"]}, "text": {"type": "string"},
         "at": {"type": "string"}, "in_minutes": {"type": "number"},
         "repeat": {"type": "string", "enum": ["none", "daily", "weekdays", "weekly"]},
+        "where": {"type": "string", "enum": ["phone", "laptop"]},
         "run": {"type": "boolean"}, "id": {"type": "string"}}, "required": ["action"]},
     tier="make", run=_remind))
+def _goal(a: dict) -> str:
+    from . import goals
+    return goals.act(a)
+
+
+def _move(a: dict) -> str:
+    from . import brain, link
+    return link.tool(dict(a, _asked=getattr(brain._REQUEST, "text", "")))
+
+
+TOOLS.append(Tool(name="goal", description=(
+    "Long-term goals: anything that takes days or weeks (\"get me 5 new customers\", \"prepare for my exams\", \"follow up "
+    "every order\"). Jarvis keeps the plan, works on each step by itself when it is due, and reports daily. create: goal = "
+    "everything the user said about it, with details; 3 to 10 steps in order, each ONE short sentence, something Jarvis can do and check (the plan grows as the work goes), with due "
+    "(YYYY-MM-DD HH:MM) when it is not for now; deadline if there is one. If a fact the plan depends on is missing, ask one "
+    "short question before creating. Also list, change (steps = the whole new list), answer (text = the user's answer to what a "
+    "goal asked), pause, resume, drop. A single time or a repeated action is remind; a job for now is start_background_task."),
+    schema={"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["create", "list", "change", "answer", "pause", "resume", "drop"]},
+        "id": {"type": "string"}, "goal": {"type": "string"}, "deadline": {"type": "string"}, "text": {"type": "string"},
+        "steps": {"type": "array", "items": {"type": "object", "properties": {
+            "text": {"type": "string"}, "due": {"type": "string"}}, "required": ["text"]}}}, "required": ["action"]},
+    tier="make", run=_goal))
+from . import link as _link  # noqa: E402
+if _link.address() or config.CLOUD:
+    TOOLS.append(Tool(name="move_task", description=(
+        "Jarvis runs on the user's laptop and in the cloud (which goes on when the laptop is closed, but has no screen, files, "
+        "WhatsApp or signed-in sites). Move a running job or goal: to = cloud or laptop, id if there is more than one. Or start "
+        "a new job there: text = the request in the user's own words, nothing added. \"In the cloud, do X\" means start X there with this, never do X yourself. Use it "
+        "when the user says cloud, or that they are closing the laptop."),
+        schema={"type": "object", "properties": {"to": {"type": "string", "enum": ["cloud", "laptop"]},
+                                                  "id": {"type": "string"}, "text": {"type": "string"}}, "required": ["to"]},
+        tier="make", run=_move))
 if canvas.available():
     TOOLS.append(Tool(name="canvas", description=(
         "The owner's university courses on Canvas (read only). action: due (assignments and events in the next "
@@ -1136,6 +1340,14 @@ if canvas.available():
     BACKGROUND_TOOLS.add("canvas")
 TOOLS += mcp_tools.tools(Tool)  # outside servers (mail, calendar, spreadsheets, papers), started only when used
 BACKGROUND_TOOLS |= {t.name for t in TOOLS if t.tier == "mcp" and mcp_tools.reads_only(t.name)}
+_connected = [s for s in GROUPS if any(_group(t.name) == s for t in TOOLS)]
+if _connected:
+    TOOLS.append(Tool(name="open_service", description=(
+        "Get the tools of a connected service when they are not in your list: " + "; ".join(f"{s} = {GROUPS[s][0]}" for s in _connected)
+        + ". Use this, never the browser or the terminal, to reach them."),
+        schema={"type": "object", "properties": {"service": {"type": "string", "enum": _connected}}, "required": ["service"]},
+        tier="read", run=_open_service))
+    BACKGROUND_TOOLS.add("open_service")
 _TOOL_MAP = {t.name: t for t in TOOLS}
 
 
@@ -1173,7 +1385,7 @@ def _choice_block(name: str, args: dict):
 
 def _bad_enum(field: str, spec: dict, value) -> str:
     allowed = spec.get("enum")
-    if allowed and isinstance(value, str) and value.strip().lower() not in allowed:
+    if allowed and isinstance(value, str) and value.strip().lower() not in [str(a).lower() for a in allowed]:
         return f"ERROR[BAD_ARGS]: '{field}' must be one of {', '.join(allowed)}, got '{value}'."
     return ""
 

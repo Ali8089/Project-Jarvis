@@ -10,10 +10,11 @@ import queue
 import re
 import threading
 import time
+import types
 
 from openai import OpenAI
 
-from . import config
+from . import cancel, config
 
 _clients: dict = {}
 _health: dict = {}  # name -> (consecutive_failures, cooldown_until)
@@ -27,10 +28,11 @@ def providers() -> list:
     # hidden reasoning chunks before every short reply (4-7 s per turn), so
     # thinking is disabled unless a lap explicitly asks for it.
     if config.DEEPSEEK_API_KEY:
-        out.append({"name": "deepseek", "base": config.BASE_URL, "key": config.DEEPSEEK_API_KEY, "model": config.MODEL,
-                    "extra": {"extra_body": {"thinking": {"type": "disabled"}}}})
+        for name in ("deepseek", "deepseek-again"):  # a slow answer is usually one slow line: the same request again overtakes it
+            out.append({"name": name, "base": config.BASE_URL, "key": config.DEEPSEEK_API_KEY, "model": config.MODEL,
+                        "extra": {"extra_body": {"thinking": {"type": "disabled"}}}})
     # OpenRouter (GPT-6 Luna) is the fallback. It needs the VPN: OpenAI models
-    # are region-blocked from some countries and answer 403 without it.
+    # are region-blocked from Hong Kong and answer 403 without it.
     if getattr(config, "OPENROUTER_API_KEY", ""):
         base = getattr(config, "OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1")
         primary = getattr(config, "OPENROUTER_MODEL", "deepseek/deepseek-v4.1-flash-1214")
@@ -53,7 +55,7 @@ def providers() -> list:
     want = {"nemotron": "nvidia", "nvidia": "nvidia", "deepseek": "deepseek", "openrouter": "openrouter"}.get(
         os.environ.get("JARVIS_BRAIN", "").strip().lower())
     if want:
-        out = [p for p in out if p["name"] == want]
+        out = [p for p in out if p["name"].startswith(want)]
     return out
 
 
@@ -61,6 +63,17 @@ def _client(p: dict) -> OpenAI:
     if p["name"] not in _clients:
         _clients[p["name"]] = OpenAI(api_key=p["key"], base_url=p["base"], timeout=25, max_retries=0)
     return _clients[p["name"]]
+
+
+def warm() -> None:
+    """Open the line to the first provider now, so the request that follows does not pay for it."""
+    p = next(iter(providers()), None)
+    if p and p["name"] == "deepseek" and time.time() - _warmed["at"] > 4:
+        _warmed["at"] = time.time()
+        _client(p).models.list(timeout=4)
+
+
+_warmed = {"at": 0.0}
 
 
 def _chain(first, rest):
@@ -107,7 +120,7 @@ def _extra_for(p: dict, think: bool, effort: str = None) -> dict:
             return {"extra_body": {"reasoning": {"enabled": True, "effort": effort}}}
         if p["name"] == "nvidia":
             return {"reasoning_effort": "medium"}
-        if p["name"] == "deepseek":
+        if p["name"].startswith("deepseek"):
             return {"extra_body": {"thinking": {"type": "enabled"}}, "reasoning_effort": effort}
         return {}
     return dict(p["extra"])
@@ -116,14 +129,16 @@ def _extra_for(p: dict, think: bool, effort: str = None) -> dict:
 def _fail(p: dict, exc: Exception) -> None:
     fails = _health.get(p["name"], (0, 0))[0] + 1
     msg = str(exc).lower()
-    # A region block (403) will not clear in 60 s; a long
+    # A region block (403 from Hong Kong) will not clear in 60 s; a long
     # cooldown stops every later turn paying for the same failed call.
-    if p["name"] == "deepseek" and ("402" in msg or "insufficient" in msg or "balance" in msg):
-        cool = 24 * 3600  # DeepSeek out of credit: stay on OpenRouter from now on
+    if p["name"].startswith("deepseek") and ("402" in msg or "insufficient" in msg or "balance" in msg):
+        cool = 600  # out of credit: look again every 10 minutes, so a top-up is noticed without a restart
     elif "402" in msg or "credits" in msg:
-        cool = 300  # OpenRouter credit check (often only in-flight reservations)
+        cool = 3600  # no credit there: asking again only delays the answer
     elif "region" in msg or "403" in msg:
         cool = 600
+    elif "connection error" in msg:
+        cool = 5  # the laptop's internet, not the provider: back on the best one as soon as it returns
     else:
         cool = min(60 * fails, 300)
     _health[p["name"]] = (fails, time.time() + cool)
@@ -187,9 +202,9 @@ def open_stream(messages: list, tool_schemas: list, think: bool = None, max_toke
 
         def work(prov=p, extra=_extra_for(p, think, effort)):
             try:
-                if prov["name"] == "deepseek" or prov["name"].startswith("openrouter"):
+                if prov["name"].startswith(("deepseek", "openrouter")):
                     extra["stream_options"] = {"include_usage": True}  # cache hit counts
-                if prov["name"] != "deepseek":
+                if not prov["name"].startswith("deepseek"):
                     msgs = [{k: v for k, v in m.items() if k != "reasoning_content"} if "reasoning_content" in m else m
                             for m in messages]
                 elif think:
@@ -222,6 +237,10 @@ def open_stream(messages: list, tool_schemas: list, think: bool = None, max_toke
     next_launch = time.perf_counter() + hedge if hedge > 0 else None
     last_err = None
     while in_flight:
+        if cancel.requested():  # "stop" while no provider answers (no internet took over a minute)
+            with lock:
+                won.set()
+            return iter([types.SimpleNamespace(choices=[], usage=None)]), order[0]["name"]
         if started < main_count and next_launch is not None and time.perf_counter() >= next_launch:
             slow_name = order[0]["name"]
             launch()
@@ -229,9 +248,9 @@ def open_stream(messages: list, tool_schemas: list, think: bool = None, max_toke
             print(f"  [router] {slow_name} slow (> {hedge:.1f}s) — hedging with {order[started - 1]['name']}")
             if started >= main_count:
                 next_launch = None
-        timeout = None
+        timeout = 0.2
         if started < main_count and next_launch is not None:
-            timeout = max(0.0, next_launch - time.perf_counter())
+            timeout = min(timeout, max(0.0, next_launch - time.perf_counter()))
         try:
             prov, first, it, exc, t0, _stream = done.get(timeout=timeout)
         except queue.Empty:

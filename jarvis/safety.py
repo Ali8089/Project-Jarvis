@@ -126,6 +126,8 @@ def _texts(name: str, args: dict) -> list:
         if isinstance(step, dict):
             for key in ("text", "target", "name", "keys", "url", "app", "row", "window"):
                 add(step.get(key))
+            if isinstance(step.get("rows"), list):  # cells written into a sheet
+                add(" ".join(str(c) for r in step["rows"] for c in (r if isinstance(r, list) else [r])))
     return out
 
 
@@ -143,19 +145,24 @@ _CALL_RE = re.compile(
 _DELETE_WINDOWS_RE = re.compile(r"file explorer|recycle bin|outlook|gmail|inbox|\bmail\b|photos|whatsapp")
 
 
-# Asking for the outcome asks for the button that does it: "email the user ..."
+# Asking for the outcome asks for the button that does it: "email Sam ..."
 # means pressing Send, "apply to Globex" means pressing Submit.
 # "apply to KPMG" no longer means "press Submit": an application stops on its review
 # page until the owner says "submit" (the owner's rule: fill, check, then submit).
 _IMPLIED_BY = {"send": ("email", "mail", "message", "text", "reply", "tell")}
 
 
+_TO_JARVIS = re.compile(r"\b(?:tell|text|message|reply(?: to)?)\s+(?:me|us)\b", re.I)  # an answer for the owner: nothing to send
+
+
 def _asked_by_user(word: str, user_text: str) -> bool:
     """True when the user's own request asks for this word ("don't send" does not)."""
+    if word.strip().lower() in _IMPLIED_BY:
+        user_text = _TO_JARVIS.sub(" ", user_text or "")
     if not user_text or not word:
         return False
     for verb in _IMPLIED_BY.get(word.strip().lower(), ()):
-        # used as a verb ("email the user", "and apply to Globex"), not a noun ("write the email")
+        # used as a verb ("email Sam", "and apply to Globex"), not a noun ("write the email")
         for m in re.finditer(r"(\w+)?\W*\b" + verb + r"\b", user_text.lower()):
             if (m.group(1) or "") not in ("the", "a", "an", "this", "that", "my", "your", "his", "her", "new", "an") \
                     and _asked_by_user(verb, user_text[m.start():] if m.group(1) is None else user_text):
@@ -231,7 +238,8 @@ def _delete_needs_confirm(window: str) -> bool:
         return True  # cannot tell where it would land: ask
 
 
-_WA_ACTS = {"type", "press", "set_text", "invoke", "click", "click_screen", "drag", "paste", "fill", "choose", "upload", "click_row"}
+_WA_ACTS = {"type", "press", "set_text", "invoke", "click", "click_screen", "drag", "paste", "fill", "choose", "upload", "click_row",
+            "draw", "save_as", "write"}
 
 
 _MAIL_SITES = re.compile(r"\b(?:mail\.google\.com|gmail\.com|outlook\.(?:live|office|office365)\.com|mail\.yahoo\.com"
@@ -311,12 +319,13 @@ def _app_door(name: str, args: dict) -> str:
     why = "that is Jarvis's own app: only the user operates it. Do not try another way."
     blob = json.dumps(args, default=str).lower()
     from .app import PORT
-    # its address on this laptop, its address for the phone, and the key to it
-    if f"127.0.0.1:{PORT}" in blob or f"localhost:{PORT}" in blob or ".ts.net" in blob or "jarvis-tokens" in blob:
+    from .link import TUNNEL
+    # its address on this laptop, its address for the phone, the way to the one in the cloud, and the keys to them
+    if any(f"{host}:{port}" in blob for host in ("127.0.0.1", "localhost") for port in (PORT, TUNNEL)) or "jarvis-key" in blob or ".ts.net" in blob or "jarvis-tokens" in blob:
         return why
     if name == "cua_run_code":
         return why if "j.a.r.v.i.s" in blob else ""
-    if name not in ("run_plan", "click_screen", "click_row", "window_action"):
+    if name not in ("run_plan", "click_screen", "click_row", "window_action", "press_keys", "type_text"):
         return ""
     named = [str(args.get("window") or args.get("app") or "")]
     named += [str(s.get("window") or "") for s in args.get("steps") or [] if isinstance(s, dict)]
@@ -332,11 +341,80 @@ def _app_door(name: str, args: dict) -> str:
     return why if any(n.strip().lower() == "j.a.r.v.i.s" for n in named) else ""  # the app window's exact title
 
 
+# "Just what was asked": buttons that take something on the user's behalf. Label -> the words that ask for it.
+_TAKES = {
+    "book": (r"\b(?:book(?:ing)?|reserve|reservation)\b", r"\b(?:book|booking|reserve|reservation)\b"),
+    "apply": (r"\bapply\b(?! (?:filters?|changes|coupon|code|settings|styles?))|\b(?:submit|send|start|continue) (?:my |your )?application\b",
+              r"\b(?:apply|application)\b"),
+    "buy": (r"\b(?:pay|buy|purchase|checkout|place (?:your |my )?order|order now|subscribe|donate)\b",
+            r"\b(?:pay|buy|purchase|order|checkout|subscribe|donate)\b"),
+    "submit": (r"^(?:submit|send|publish|post)\b", r"\b(?:submit|send|publish|post|reply|tell)\b"
+               r"|(?<!\bthis )(?<!\bthat )(?<!\bthe )(?<!\bmy )(?<!\blast )(?<!\blatest )\b(?:email|e-mail|message)\b"),  # "this email" is a thing
+    "join": (r"^(?:sign up|register|create (?:an )?account|enrol+)\b", r"\b(?:sign up|register|account|enrol+|join)\b"),
+}
+_PRESSES = ("invoke", "click", "click_screen", "click_row")
+
+
+def takes(name: str, args: dict) -> list:
+    """(kind, button label, is a link) for every press in this call that books, applies, buys, submits or signs up."""
+    from . import web
+
+    out = []
+    items = [(name, args)] + [(str(s.get("do", "")).lower(), s) for s in args.get("steps") or [] if isinstance(s, dict)]
+    for action, a in items:
+        if action not in _PRESSES:
+            continue
+        link = False
+        for label in _targets(action, a) or [str(a.get("target") or a.get("name") or a.get("row") or "")]:
+            if name == "run_browser_plan":
+                link = web.role_of(label) == "link"
+                label = web.name_of(label)
+            label = " ".join(str(label).lower().split())
+            if not label or len(label) > 40:  # a long label is a title or a row, not a button
+                continue
+            for kind, (button, _) in _TAKES.items():
+                if re.search(button, label):
+                    out.append((kind, label, link))
+                    break
+    return out
+
+
+_FETCHES = re.compile(r"\b(?:iwr|irm|curl|wget|invoke-webrequest|invoke-restmethod|downloadstring|downloadfile|downloaddata|"
+                      r"uploadstring|uploadfile|webclient|httpclient|start-bitstransfer|send-mailmessage|tcpclient|ssh|scp|"
+                      r"ftp|requests|urllib|http\.client|httpx|aiohttp|socket|ftplib|smtplib|fetch)\b"
+                      r"|\bgit\s+(?:clone|pull|push|fetch)\b|https?://", re.I)
+
+
+def reaches_web(command: str) -> bool:
+    """Does the command visibly go out to the network? (A program it starts may still do so unseen.)"""
+    return bool(_FETCHES.search(command or ""))
+
+
+def takes_button(label: str) -> bool:
+    """Is this the label of a button that books, applies, buys, submits or signs up?"""
+    label = " ".join(str(label).lower().split())
+    return 0 < len(label) <= 40 and any(re.search(button, label) for button, _ in _TAKES.values())
+
+
+def unasked(name: str, args: dict, user_text: str, done: set) -> str:
+    """Why this press needs a yes, or ''. `done` holds what this request has already pressed."""
+    seen = set(done)
+    for kind, label, link in takes(name, args):
+        asked = re.search(_TAKES[kind][1], _TO_JARVIS.sub(" ", user_text or ""), re.I)
+        if not asked:
+            return f"{label!r}, which you did not ask me to do"
+        if not link and (kind, label) in seen:  # whatever numbers the request mentions: "two of us" is one booking
+            return f"{label!r} a second time - it was already pressed once for this request"
+        if not link:
+            seen.add((kind, label))
+    return ""
+
+
 def probe(name: str, args: dict, user_text: str = "") -> tuple:
     """Return (decision, reason). decision is 'allow', 'confirm' or 'block'.
 
     `user_text` is what the user asked for this turn. A risky word the user
-    themselves used ("close that window", "send it to the user") is not asked back:
+    themselves used ("close that window", "send it to Sam") is not asked back:
     the gate is for actions the model chose on its own. Everything else —
     key combos, blocked text, first-use consent — behaves as before.
     """
@@ -355,7 +433,7 @@ def probe(name: str, args: dict, user_text: str = "") -> tuple:
     if name == "run_command":  # judged as a command, not by the words in it; the user's words waive nothing
         from . import shell
         return shell.classify(str(args.get("command", "")), args.get("shell") or "powershell", args.get("cwd"))
-    if name in ("write_document", "save_profile"):  # their words are content, not actions (injection_risk still applies)
+    if name in ("write_document", "save_profile", "goal", "move_task"):  # their words are content, not actions (injection_risk still applies; a goal's steps are checked as they are done)
         return "allow", ""
     texts = [t.lower() for t in _texts(name, args)]
     targets = [t.lower() for t in _targets(name, args)]
@@ -385,6 +463,8 @@ def probe(name: str, args: dict, user_text: str = "") -> tuple:
     for step in args.get("steps", []) or []:
         if isinstance(step, dict) and str(step.get("do", "")).lower() in ("type", "set_text"):
             _maybe_content(step.get("text"))
+        elif isinstance(step, dict) and str(step.get("do", "")).lower() == "write":  # only ever text in a document (jarvis/office.py)
+            long_content.update(t.strip().lower() for t in _texts("", {"steps": [{k: step.get(k) for k in ("text", "rows")}]}))
 
     for t in texts:
         for bad in BLOCKED_TEXT:
@@ -407,6 +487,15 @@ def probe(name: str, args: dict, user_text: str = "") -> tuple:
 
     keys = [t.replace(" ", "") for t in texts]
     steps = [s for s in args.get("steps", []) or [] if isinstance(s, dict)]
+    for s in steps:
+        if str(s.get("do", "")).lower() == "save_as":
+            from . import reflex, tools
+            try:
+                path = tools._safe_path(str(s.get("path") or ""))
+            except (ValueError, OSError) as exc:
+                return "block", f"cannot save there: {exc}"
+            if path.exists() and path not in reflex.SAVED:
+                return "confirm", f"replaces the file {path.name!r} that is already there"
     pressed = [(args.get("keys"), args.get("window"))] + [
         (s.get("keys"), s.get("window") or args.get("window")) for s in steps
     ]
@@ -442,7 +531,7 @@ def probe(name: str, args: dict, user_text: str = "") -> tuple:
         if re.search(r"mail|outlook|gmail|compose|new message|draft|reply|forward", win_txt):
             return "confirm", "Escape in a mail/compose window discards the draft"
 
-    # Whole words only: "sunflower" or "payment" must not trip "pay".
+    # Whole words only: "payphone" or "payment" must not trip "pay".
     pattern = r"\b(" + "|".join(re.escape(w) for w in RISKY_WORDS) + r")\b"
     for t in texts:
         if t in long_content:
@@ -479,6 +568,10 @@ _WHAT_IT_DOES = (("send", "send something"), ("forward", "send something"), ("re
                  ("format", "erase a drive"))
 
 
+def pressed(name: str, args: dict, done: set) -> None:
+    done.update((kind, label) for kind, label, link in takes(name, args) if not link)
+
+
 def plain_question(name: str, args: dict, reason: str) -> str:
     """The approval question in everyday words (the reason stays for the records)."""
     r = reason or ""
@@ -487,12 +580,27 @@ def plain_question(name: str, args: dict, reason: str) -> str:
     if name == "whatsapp":
         from . import whatsapp
         return whatsapp.question(args)
+    if "this job has no web access" in r:
+        return f"This build job wants to go to the web: {str(args.get('command', ''))[:200]}. Should I let it?"
     if name == "run_command":
         what = r.split(":")[0].strip()
         what = what[3:] if what.startswith("it ") else "changes files on your computer"
         names = list(dict.fromkeys(os.path.basename(n.replace("\\", "/")) for n in
-                                   re.findall(r"[\w\-.\\/:~]+\.[A-Za-z0-9]{1,5}\b", str(args.get("command", "")))))[:2]
+                                   re.findall(r"[\w\-.\\/:~]+\.[A-Za-z0-9]{1,5}\b", str(args.get("command", "")))
+                                   # not "e.g" or "-0.0" from code inside the command
+                                   if re.search(r"\.(?=[A-Za-z0-9]{0,4}[A-Za-z])[A-Za-z0-9]{1,5}$", n)
+                                   and n.lower() not in ("e.g", "i.e")))[:2]
         return f"This command {what}" + (f" ({', '.join(names)})" if names else "") + ". Should I go ahead?"
+    if "put together after reading your accounts" in r:
+        return f"After reading your accounts, I want to open an address I made myself: {r.split('accounts: ', 1)[-1]}. Is that okay?"
+    if "this lasting job may come from" in r:
+        return f"A page or file I read may have asked for this: {str(args.get('goal') or args.get('text') or 'a job')[:200]}. Should I set it up?"
+    if "start a job by itself later" in r:
+        return f"Should I set this to run by itself later: {str(args.get('text', ''))[:200]}?"
+    if " a second time" in r:
+        return f"I already pressed {r.split(' a second time')[0]} once. Should I press it again?"
+    if ", which you did not ask me to do" in r:
+        return f"Should I press {r.split(', which you did not')[0]}? You didn't ask me to."
     if "instructions inside a file or page" in r:
         return "A page or file I just read may have asked for this, not you. Should I go ahead?"
     if "starts a call" in r:
@@ -500,6 +608,9 @@ def plain_question(name: str, args: dict, reason: str) -> str:
     if "closes a window" in r or "can close or stop" in r:
         win = args.get("window") or args.get("app") or ""
         return f"Should I close {win}?" if win else "Should I close it? You didn't ask me to."
+    m = re.search(r"replaces the file '(.+)' that is already there", r)
+    if m:
+        return f"{m.group(1)} already exists. Should I replace it?"
     if "Delete here" in r:
         return "Should I delete it? That can't be undone."
     if "discards the draft" in r:
@@ -528,6 +639,21 @@ _ASKS_DOC_RE = re.compile(r"\b(?:make|create|draft|prepare|pdf|deck|slide|presen
 _RISKY_BUTTON_RE = re.compile(r"\b(?:send|submit|save|delete|remove|post|publish|pay|buy|order|book|apply|confirm)\b", re.I)
 
 
+PRIVATE = ("gmail__", "gdrive__", "m365__", "telegram__", "gcalendar__")  # tools that read the owner's accounts
+
+
+def carries_out(name: str, args: dict, met: str) -> str:
+    """Could this page address carry private text out? A job working alone that has read the owner's accounts may open
+    plain addresses and ones it was given or found, not one it put together itself. Why it must ask, or ''."""
+    if name not in ("read_page", "read_pdf", "run_browser_plan", "browser_read"):
+        return ""
+    for url in re.findall(r"(?:https?://|www\.)[^\s\"'\\]+", json.dumps(args, ensure_ascii=False)):
+        extra = re.sub(r"^(?:https?://)?[^/?#]+/?", "", url)
+        if (len(extra) > 60 or "?" in extra or "#" in extra) and url not in met:
+            return f"this page address was put together after reading your accounts: {url[:200]}"
+    return ""
+
+
 def injection_risk(name: str, args: dict, user_text: str) -> str:
     """Why an otherwise allowed action needs a yes after untrusted text was read, or ''.
     (A run_command that is not "allow" is confirmed or blocked by probe already; an
@@ -550,6 +676,11 @@ def injection_risk(name: str, args: dict, user_text: str) -> str:
             return ""  # a web address in text sends nothing, and reading a written-out page address carries no data
         return ("this action may come from instructions inside a file or page (run_command: "
                 f"{' '.join(command.split())[:200]} {shell.approval_tag(command, args.get('cwd'))})")
+    if name in ("goal", "move_task") and args.get("action", "create") in ("create", "change") or (
+            name == "remind" and args.get("run")):
+        if re.search(r"\b(goal|plan|cloud|laptop|move|schedule|every|daily|weekly|remind)", user_text or "", re.I):
+            return ""
+        return f"this lasting job may come from instructions inside a file or page ({name} {json.dumps(args, ensure_ascii=False)[:160]})"
     risky = name == "write_document" or (name == "run_browser_plan" and any(
         isinstance(s, dict) and str(s.get("do", "")).lower() in ("fill", "type", "click")
         and _RISKY_BUTTON_RE.search(str(s.get("target", ""))) for s in args.get("steps") or []))

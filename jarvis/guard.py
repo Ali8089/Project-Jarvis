@@ -1,15 +1,15 @@
 """Choice guard — refuse an action that contradicts what the user just chose.
 
-Live failure: the user said "the task bar says take me to New Zealand website
+Live failure: the user said "the task bar says take me to Hong Kong website
 or stay on US website. stay on US website." and the model called
-click_row 'New Zealand'. The model is not the right place to enforce that; this
+click_row 'Hong Kong'. The model is not the right place to enforce that; this
 is a hard check in front of every action.
 
 Rules (deliberately conservative — when unsure, allow):
-  1. An explicitly rejected option ("not New Zealand", "don't click Cancel")
+  1. An explicitly rejected option ("not Hong Kong", "don't click Cancel")
      may never be clicked/typed/navigated to.
   2. When the user states a preference ("stay on the US site", "keep it on
-     the UK version", "click New Zealand"), a competing option that the user
+     the UK version", "click Hong Kong"), a competing option that the user
      mentioned (or that sits on screen next to the preferred one) is blocked.
 """
 
@@ -21,7 +21,7 @@ _local = threading.local()  # one request per thread: server jobs run side by si
 _ALIASES = {
     "us": {"us", "usa", "unitedstates", "unitedstatesofamerica", "america", "u.s.", "u.s"},
     "uk": {"uk", "unitedkingdom", "britain", "greatbritain"},
-    "newzealand": {"newzealand", "nz"},
+    "hongkong": {"hongkong", "hk"},
     "uae": {"uae", "unitedarabemirates"},
 }
 
@@ -33,11 +33,11 @@ _DESIRE_RES = [
     # "i want the US site", "i said the UK version" (only with an option noun,
     # so "i said scroll up" is not mistaken for a choice)
     re.compile(r"\bi\s+(?:want|said|meant|mean|prefer)\s+(?:the\s+)?(.+?)\s+" + _NOUN + r"\b"),
-    # "use the UK site" (with a noun: "use whatsapp to message the user" is not a choice)
+    # "use the UK site" (with a noun: "use whatsapp to message Sam" is not a choice)
     re.compile(r"\b(?:use|prefer)\s+(?:the\s+)?(.+?)\s+" + _NOUN + r"\b"),
 ]
 
-# "click New Zealand", "select Daniel in WhatsApp": names a target, but says nothing
+# "click Hong Kong", "select Usman in WhatsApp": names a target, but says nothing
 # against other controls unless the named one is on screen next to them.
 _CLICK_RES = [
     re.compile(r"\b(?:click|select|choose|pick)\s+(?:on\s+)?(?:the\s+)?(.+?)(?:\s+" + _NOUN + r")?(?=[.,!?]|$|\s+(?:and|or|but|please|to|in|on|by)\b)"),
@@ -48,7 +48,7 @@ _KIND = {"chat", "file", "folder", "button", "link", "row", "item", "message", "
          "contact", "result", "song", "video", "site", "website", "page", "tab", "window", "with", "named", "called"}
 
 _REJECT_RES = [
-    # "not New Zealand", "don't click New Zealand", "do not go to the NZ site", "never use Cancel"
+    # "not Hong Kong", "don't click Hong Kong", "do not go to the HK site", "never use Cancel"
     re.compile(r"\b(?:not|never|don'?t|do\s+not|dont)\s+(?:the\s+)?(?:click\s+|open\s+|go\s+to\s+|use\s+|want\s+|on\s+)?(.+?)(?:\s+" + _NOUN + r")?(?=[.,!?]|$|\s+(?:and|or|but)\b)"),
 ]
 
@@ -85,7 +85,7 @@ def active(text: str = None) -> bool:
 
 
 def _tokens(text: str) -> list:
-    """Lowercase word tokens; 'U.S.' -> 'us', 'New-Zealand' -> 'new zealand'."""
+    """Lowercase word tokens; 'U.S.' -> 'us', 'Hong-Kong' -> 'hong kong'."""
     t = (text or "").lower().replace("u.s.", "us").replace("u.s", "us")
     t = re.sub(r"[^a-z0-9]+", " ", t)
     return [w for w in t.split() if w]
@@ -183,14 +183,14 @@ def check(label: str, text: str = None, screen: list = None) -> str:
     if any(_matches(lab, w) for w in wants):
         return None  # it is exactly what the user chose
 
-    # 2a) the label is an alternative the user mentioned ("... new zealand website or stay on us")
+    # 2a) the label is an alternative the user mentioned ("... hong kong website or stay on us")
     for opt in _screen_options(low):
         if any(_matches(opt, w) for w in wants):
             continue  # this option IS the chosen one
         if _matches(lab, opt):
             return f"the user chose {wants[0]!r}; {lab!r} is the other option they mentioned"
 
-    # the label carries the name the user said ("chat with daniel" -> "Daniel Bhai")
+    # the label carries the name the user said ("chat with usman" -> "Usman Bhai")
     named = {w for want in wants for w in _tokens(want)} - _STOP - _KIND
     if named & set(lab_toks):
         return None
@@ -208,7 +208,7 @@ def check(label: str, text: str = None, screen: list = None) -> str:
                 return f"the user chose {wants[0]!r}; {lab!r} is a different option on screen"
 
     # 2d) the user stated a choice and this is a short, specific label that is
-    #     not it ("stay on the US site" -> clicking "New Zealand"). Generic UI
+    #     not it ("stay on the US site" -> clicking "Hong Kong"). Generic UI
     #     words were already let through above.
     if prefs and len(lab_toks) <= 3:
         return f"the user chose {wants[0]!r}, not {lab!r}"
@@ -265,8 +265,8 @@ _PROTECTED = {"claude", "task manager"}  # never touched unless the user names t
 
 
 # ---------------------------------------------------------------- recipient
-# Live: "call mama" rang Hasham; benchmark: "send hasham hi" (no Hasham chat)
-# sent "hi" to Daniel Bhai. In a messaging app, a chat the user did not name is
+# Live: "call mama" rang Omar; benchmark: "send omar hi" (no Omar chat)
+# sent "hi" to Usman Bhai. In a messaging app, a chat the user did not name is
 # never opened for them.
 _MESSAGING = re.compile(r"whatsapp|telegram|messenger|signal|teams|discord|slack|instagram|skype|viber", re.I)
 _UI_WORDS = {"chat", "chats", "group", "groups", "new", "archived", "search", "settings", "status", "calls",
@@ -274,7 +274,7 @@ _UI_WORDS = {"chat", "chats", "group", "groups", "new", "archived", "search", "s
              "the", "in", "on", "with", "a", "an", "of", "to", "row", "item", "button", "box", "icon", "message",
              "messages", "type", "send", "voice", "video", "call", "menu", "back", "close", "attach", "emoji"}
 _POINTING = re.compile(r"\b(him|her|them|this|that|current|same|reply)\b", re.I)
-# the word after one of these is who the user means ("tell Mummy ...", "send it to the user")
+# the word after one of these is who the user means ("tell Mummy ...", "send it to Sam")
 # a bare "to" counts only after send/write/reply/forward ("I want to come" names no one)
 _ADDRESSED = re.compile(r"\b(?:tell|message|text|call|ask)\s+(?=([^\W\d_]+))"
                         r"|\b(?:send|write|reply|forward|say)\b[^.!?]*?\bto\s+(?=([^\W\d_]+))", re.I)

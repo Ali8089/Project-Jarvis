@@ -177,6 +177,39 @@ def take_pending():
     return url
 
 
+def shot_point(x, y):
+    """A 0-999 position on the latest screenshot as a screen position, or None when there is none."""
+    (left, top), (w, h) = _LAST_SHOT["origin"], _LAST_SHOT["size"]
+    try:
+        x, y = max(0, min(999, float(x))), max(0, min(999, float(y)))
+    except (TypeError, ValueError):
+        return None
+    return (left + round(x * (w - 1) / 999), top + round(y * (h - 1) / 999)) if w and h else None
+
+
+def crop(box):
+    """The pixels of a screen rectangle now, or None."""
+    from PIL import ImageGrab
+    try:
+        return ImageGrab.grab(bbox=tuple(int(v) for v in box), all_screens=True)
+    except Exception:
+        return None
+
+
+def changed(before, box, wait: float = 0.6) -> bool:
+    """Did this part of the screen change within `wait` seconds? True when it cannot be told."""
+    from PIL import ImageChops
+    end = time.time() + wait
+    while before is not None:
+        now = crop(box)
+        if now is None or now.size != before.size or ImageChops.difference(now.convert("RGB"), before.convert("RGB")).getbbox():
+            return True
+        if time.time() >= end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def click_point(x, y) -> str:
     """Click a position the brain chose on the latest screenshot (0-999 across and down)."""
     from . import desktop

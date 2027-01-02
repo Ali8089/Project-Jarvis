@@ -46,11 +46,66 @@ def load(task_id: str) -> dict:
     return next((s for s in _all() if s.get("id") == task_id), None)
 
 
-_ONE_AT_A_TIME = threading.Lock()
+AT_ONCE = 3  # jobs side by side (an 8 GB laptop and a small server both cope); more wait their turn
+_SLOTS = queue.Queue()
+for _n in range(AT_ONCE):
+    _SLOTS.put(_n)
+
+
+def take_slot(event):
+    """A free place among the running jobs, waiting for one; None when cancelled while waiting."""
+    while not event.is_set():  # a cancel must not wait for its turn
+        try:
+            return _SLOTS.get(timeout=0.2)
+        except queue.Empty:
+            pass
+    return None
+
+
+def free_slot(slot) -> None:
+    if slot is not None:
+        _SLOTS.put(slot)
+
+
+ENGINE = None  # the app's task list, when Jarvis runs as the app: its jobs are shown there, and can wait for a yes
+
+
+def ask_owner(what: str, question: str, voice: bool) -> None:
+    """A job on the side is waiting for a yes."""
+    if voice:
+        ANNOUNCE.put(f"I need your approval in the app. {question[:250]}")
+    _tell_owner_if_away({"status": "needs_approval", "goal": what}, question + " Answer in the Jarvis app.")
+
+
+def finished(what: str, state: str, answer: str, voice: bool) -> None:
+    if voice:
+        ANNOUNCE.put(f"Background task {'failed' if state == 'error' else 'done'}: {' '.join(answer.split())[:200]}")
+    _tell_owner_if_away({"status": {"error": "failed"}.get(state, state), "goal": what}, answer)
+
+
+def _app_status(task_id: str = None) -> str:
+    link = ENGINE.link
+    there = [dict(t, id=f"{link.other}-{t['id']}") for t in link.tasks if not t["text"].startswith("Goal: ")] if link else []
+    rows = [t for t in ENGINE.public() if t["side"]][-10:] + there[-8:]
+    if task_id:
+        rows = [t for t in rows if str(t["id"]) == str(task_id)] or (there[-8:] if link and str(task_id).lower() == link.other else [])
+    if task_id and not rows:
+        return f"ERROR: no background task with id {task_id!r}"
+    return "\n".join(f"{t['id']}: {t['state']}, {t['count']} steps - {t['text'][:150]}"
+                     + (f"\n  last step: {t['steps'][-1]}" if t["steps"] else "")
+                     + (f"\n  waiting for the user's yes in the app: {t['question']}" if t["question"] else "")
+                     + (f"\n  answer: {t['answer'] if task_id else t['answer'][:300]}" if t["answer"] else "")
+                     for t in rows) + ("" if not link or link.on() else
+                                       f"\n(the {link.other} has not answered for a while: its jobs may have moved on)") or "no background tasks"
 
 
 def start(goal: str, speak=None, mode: str = None) -> str:
     from . import mode as jmode
+    if ENGINE is not None:
+        task = ENGINE.add(goal, side=True)
+        task["mode"] = mode or ("fast" if task["mode"] == "computer" else task["mode"])
+        ENGINE.start_side(task)
+        return str(task["id"])
     task_id = uuid.uuid4().hex[:8]
     state = {"id": task_id, "goal": goal, "mode": mode or jmode.current(), "status": "running", "started": time.strftime("%Y-%m-%d %H:%M:%S"),
              "finished": "", "steps": 0, "checklist": [], "last_step": "", "answer": "", "pending_approvals": []}
@@ -78,21 +133,18 @@ def _run(state: dict, event: threading.Event, speak) -> None:
         _save(state)
         return False
 
-    # one background task at a time: they share the background browser, and one
-    # task's page reads must never be mixed with another's clicks
-    locked = _ONE_AT_A_TIME.acquire(blocking=False)
-    if not locked:
-        state["status"] = "queued"
-        _save(state)
-        while not locked and not event.is_set():  # a cancel must not wait for its turn
-            locked = _ONE_AT_A_TIME.acquire(timeout=0.2)
-        state["status"] = "running"
-        _save(state)
+    state["status"] = "queued"
+    _save(state)
+    slot = take_slot(event)
+    state["status"] = "running"
+    _save(state)
     cancelling.use(event)
     try:
         if not event.is_set():
             desktop.init_thread()
+            brain._REQUEST.session = f"task {state['id']}"
             with web.use_mode("background"):
+                web.use_slot(slot)
                 try:
                     answer = brain.ask([{"role": "user", "content": state["goal"]}], on_event=on_event,
                                        confirm=confirm, voice=False, budget=BUDGET, background=True,
@@ -113,8 +165,7 @@ def _run(state: dict, event: threading.Event, speak) -> None:
     except Exception as exc:
         state["status"], answer = "failed", f"{type(exc).__name__}: {str(exc)[:300]}"
     finally:
-        if locked:
-            _ONE_AT_A_TIME.release()
+        free_slot(slot)
     state["answer"] = answer
     state["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
     _save(state)
@@ -171,6 +222,8 @@ def _open_finished() -> None:
 
 
 def status(task_id: str = None) -> str:
+    if ENGINE is not None:
+        return _app_status(task_id)
     states = [load(task_id)] if task_id else _all()[-10:]
     if task_id and states[0] is None:
         return f"ERROR: no background task with id {task_id!r}"
@@ -196,6 +249,15 @@ def status(task_id: str = None) -> str:
 
 
 def cancel(task_id: str) -> str:
+    if ENGINE is not None:
+        if ENGINE.link and str(task_id).startswith(ENGINE.link.other + "-"):
+            ENGINE.link.send("stop", {"id": int(str(task_id).rpartition("-")[2])})
+            return f"cancelling {task_id}: it stops at its next step"
+        task = ENGINE.tasks.get(int(task_id)) if str(task_id).isdigit() else None
+        if not task or not task["side"] or task["state"] not in ("queued", "running", "approval"):
+            return f"ERROR: no running background task with id {task_id!r}"
+        ENGINE.stop(task["id"])
+        return f"cancelling background task {task_id}: it stops at its next step"
     event = _EVENTS.get(task_id)
     if event is None:
         return f"ERROR: no running background task with id {task_id!r}"

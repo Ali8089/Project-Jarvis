@@ -366,7 +366,7 @@ def make_whatsapp(vd):
         t = VCtrl(name, "Text", 0, 0, 80, 20)
         return VCtrl(name, "DataItem", 0, 0, 200, 40, children=[t], on_invoke=open_chat(name))
 
-    rows = [row("Daniel Bhai"), row("Alex Raza"), row("Mummy"), row("Office Group")]
+    rows = [row("Usman Bhai"), row("Sam Raza"), row("Mummy"), row("Office Group")]
     lst = VCtrl("Chats", "List", 0, 0, 220, 300, children=rows)
     win = vd.add_window("WhatsApp", [lst], cls="ApplicationFrameWindow", pid=222)
     return win, st
@@ -391,7 +391,7 @@ def make_spotify(vd, wrong_song=False):
     def track(title, kind, artist, btn_name):
         kids = [VCtrl(f"{kind} • {artist}" if artist else kind, "Text", 0, 0, 100, 20)]
         kids.append(VCtrl(btn_name, "Button", 0, 0, 30, 30,
-                          on_invoke=play(title, artist, "River Song" if wrong_song else None)))
+                          on_invoke=play(title, artist, "Nadiyon Paar" if wrong_song else None)))
         return VCtrl(title, "DataItem", 0, 0, 300, 50, children=kids)
 
     grid = VCtrl("Search results", "DataGrid", 0, 100, 500, 400, children=[
@@ -536,14 +536,14 @@ def scenario_calculator_plan():
 
 def scenario_whatsapp_row():
     """Complex task 2: click a row in a list app (duplicate rows, no buttons)."""
-    print("\n[2] Complex task: 'open the chat with Daniel Bhai' (row addressing)")
+    print("\n[2] Complex task: 'open the chat with Usman Bhai' (row addressing)")
     vd = VirtualDesktop()
     wa, st = make_whatsapp(vd)
     vd.install()
-    out = desktop.click_row("WhatsApp", "Daniel Bhai")
+    out = desktop.click_row("WhatsApp", "Usman Bhai")
     print(f"       click_row -> {out!r}; chat={st['chat']!r}")
-    check("row resolved to Daniel Bhai", st["chat"] == "Daniel Bhai", str(st))
-    check("reports pressed row", "Daniel Bhai" in out, out)
+    check("row resolved to Usman Bhai", st["chat"] == "Usman Bhai", str(st))
+    check("reports pressed row", "Usman Bhai" in out, out)
     # wrong row must not be clicked
     out2 = desktop.click_row("WhatsApp", "Office Group")
     check("second row also resolvable", st["chat"] == "Office Group", str(st))
@@ -626,14 +626,14 @@ def scenario_escalation():
     safety._CONSENT = None
 
     model, saved_router = install_model([
-        ("tool", "click_row", {"window": "WhatsApp", "row": "Daniel Bhai"}),
-        ("text", "Opened the chat with Daniel Bhai."),
+        ("tool", "click_row", {"window": "WhatsApp", "row": "Usman Bhai"}),
+        ("text", "Opened the chat with Usman Bhai."),
     ])
     events = []
-    hist = [{"role": "user", "content": "daniel bhai, what is the capital of france?"}]  # -> 'chat' profile (no tools)
+    hist = [{"role": "user", "content": "usman bhai, what is the capital of france?"}]  # -> 'chat' profile (no tools)
     answer = brain.ask(hist, on_event=lambda k, d: events.append((k, d)), confirm=lambda p: True)
     print(f"       answer={answer!r}; events={[e for e in events if e[0]=='tools']}")
-    check("all tools sent on the first lap", any(k == "tools" and d == "33 tools" for k, d in events), str(events))
+    check("all tools sent on the first lap", any(k == "tools" and d == "35 tools" for k, d in events), str(events))
     check("no profile narrowing / escalation needed", not any("escalated" in d for k, d in events if k == "tools"), str(events))
     check("a first-lap click_row in WhatsApp is refused (whatsapp tool only)", st["chat"] is None, str(st))
     restore_model(saved_router)
@@ -766,12 +766,12 @@ def _restore_side_effects(saved):
 
 
 def scenario_quick_shortcut_app():
-    """'open new tab in chrome' while CodeEditor is in front must target Chrome."""
-    print("\n[9] Quick path: 'open new tab in chrome' with CodeEditor in front")
+    """'open new tab in chrome' while WorkBuddy is in front must target Chrome."""
+    print("\n[9] Quick path: 'open new tab in chrome' with WorkBuddy in front")
     vd = VirtualDesktop()
-    vd.add_window("CodeEditor AI", [VCtrl("Editor", "Edit")], cls="Chrome_WidgetWin_1", pid=688)
+    vd.add_window("WorkBuddy AI", [VCtrl("Editor", "Edit")], cls="Chrome_WidgetWin_1", pid=688)
     ch = vd.add_window("NVIDIA Corporation - Google Chrome", [VCtrl("Tab", "TabItem")], cls="Chrome_WidgetWin_1", pid=3556)
-    vd.foreground = vd.windows["CodeEditor AI"]
+    vd.foreground = vd.windows["WorkBuddy AI"]
     vd.install()
     try:
         out = voice.quick_answer("open new tab in chrome.")
@@ -844,10 +844,10 @@ def scenario_unverified_not_spoken():
 
 
 def scenario_choice_guard():
-    """Choice guard: 'stay on US website' must never click 'New Zealand'."""
-    print("\n[12] Choice guard: user said stay on US, model tries New Zealand")
+    """Choice guard: 'stay on US website' must never click 'Hong Kong'."""
+    print("\n[12] Choice guard: user said stay on US, model tries Hong Kong")
     vd = VirtualDesktop()
-    st = {"text": "You appear to be located in New Zealand.", "nz": False, "us": False}
+    st = {"text": "You appear to be located in Hong Kong.", "hk": False, "us": False}
 
     class _LiveText(VCtrl):
         @property
@@ -862,8 +862,8 @@ def scenario_choice_guard():
     msg.__class__ = _LiveText
 
     def pick_hk():
-        st["nz"] = True
-        st["text"] = "New Zealand site"
+        st["hk"] = True
+        st["text"] = "Hong Kong site"
 
     def pick_us():
         st["us"] = True
@@ -871,7 +871,7 @@ def scenario_choice_guard():
 
     win = vd.add_window("2027 Year-Ahead Investment Outlook", [
         msg,
-        VCtrl("New Zealand", "Button", 0, 40, 100, 30, on_invoke=pick_hk),
+        VCtrl("Hong Kong", "Button", 0, 40, 100, 30, on_invoke=pick_hk),
         VCtrl("Stay on U.S. site", "Button", 0, 80, 140, 30, on_invoke=pick_us),
         VCtrl("Select a Role", "Button", 0, 120, 120, 30),
     ], cls="Chrome_WidgetWin_1", pid=777)
@@ -888,15 +888,15 @@ def scenario_choice_guard():
 
     model, saved_router = install_model([
         ("tool", "run_plan", {"window": "2027 Year-Ahead Investment Outlook", "steps": [
-            {"do": "invoke", "name": "New Zealand"}, {"do": "expect", "text": "New Zealand"}]}),
+            {"do": "invoke", "name": "Hong Kong"}, {"do": "expect", "text": "Hong Kong"}]}),
         ("tool", "run_plan", {"window": "2027 Year-Ahead Investment Outlook", "steps": [
             {"do": "invoke", "name": "Stay on U.S. site"}, {"do": "expect", "text": "United States"}]}),
         ("text", "Stayed on the U.S. site."),
     ])
-    hist = [{"role": "user", "content": "no. no. there is a task bar open that's saying take me to new zealand website or stay on us website. stay on us website."}]
+    hist = [{"role": "user", "content": "no. no. there is a task bar open that's saying take me to hong kong website or stay on us website. stay on us website."}]
     answer = brain.ask(hist, confirm=lambda p: True)
     tool_msgs = [m.get("content", "") for m in hist if m.get("role") == "tool"]
-    check("New Zealand click was blocked", st["nz"] is False and any("blocked" in t for t in tool_msgs), str(tool_msgs)[:200])
+    check("Hong Kong click was blocked", st["hk"] is False and any("blocked" in t for t in tool_msgs), str(tool_msgs)[:200])
     check("the chosen US option was clicked", st["us"] is True, str(st))
     check("final answer confirms US", "U.S." in answer, answer)
     restore_model(saved_router)

@@ -32,9 +32,14 @@ def main() -> None:
     (work / "res" / "drawable-nodpi").mkdir(parents=True)
     shutil.copy(HERE.parent / "jarvis" / "ui" / "icon-512.png", work / "res" / "drawable-nodpi" / "icon.png")
 
+    # the reminder timing is checked first (it is the one part that runs on the laptop)
+    run(JAVA / "javac.exe", "--release", "11", "-d", work / "test", HERE / "src" / "com" / "jarvis" / "app" / "Due.java",
+        HERE / "test" / "DueTest.java")
+    run(JAVA / "java.exe", "-cp", work / "test", "com.jarvis.app.DueTest")
+
     run(BUILD / "aapt2.exe", "compile", "--dir", work / "res", "-o", work / "res.zip")
     run(BUILD / "aapt2.exe", "link", "-o", work / "plain.apk", "-I", ANDROID, "--manifest", HERE / "AndroidManifest.xml",
-        "--min-sdk-version", "29", "--target-sdk-version", "34", "--version-code", "2", "--version-name", "1.1",
+        "--min-sdk-version", "29", "--target-sdk-version", "34", "--version-code", "6", "--version-name", "1.5",
         work / "res.zip")
     run(JAVA / "javac.exe", "-nowarn", "--release", "11", "-classpath", ANDROID, "-d", work / "classes",
         *(HERE / "src").rglob("*.java"))

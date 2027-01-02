@@ -54,7 +54,8 @@ def _parse_line(s: str):
             return None
         role = role_m.group(1)
     name_m = (re.match(r'[A-Za-z][\w-]*(?: [\w-]+)*? "((?:[^"\\]|\\.)*)"', body)
-              or re.search(r'role:[\w-]+\[name\*?="((?:[^"\\]|\\.)*)"\]', body))  # not a css [name=...] field name
+              or re.search(r'role:[\w-]+\[name\*?="((?:[^"\\]|\\.)*)"\]', body)  # not a css [name=...] field name
+              or re.search(r'css:\S*?\[(?:aria-label|placeholder|title|alt)\*?="((?:[^"\\]|\\.)+)"\]', body))  # icon buttons, search boxes
     attrs = re.findall(r"\s\[([^\]]*)\]", body)  # [checked], [url=...]: a bracket after a space, not a locator's [name=...]
     return ind, role, (name_m.group(1) if name_m else None), (ref.group(1) if ref else None), attrs
 
@@ -88,6 +89,10 @@ def convert_snapshot(snap: str, interactive: bool = True, main_only: bool = Fals
             nxt = _TEXT_LINE.match(lines[k + 1])
             if nxt and len(nxt.group("ind")) >= len(ind):
                 name = nxt.group("name")
+        if ref and name is None and role in ("textbox", "searchbox", "input", "textarea") and k:  # its label stands before it
+            before = _TEXT_LINE.match(lines[k - 1])
+            if before and (len(before.group("ind")) == len(ind) or (k > 1 and lines[k - 2].strip() == "label")):
+                name = before.group("name")
         if interactive and not ref and not (role in _HEADINGS and name):
             continue
         line = f"{ind}- {_ROLE.get(role, role)}" + (f' "{name}"' if name is not None else "")
@@ -197,7 +202,7 @@ class EgoBridge:
         ms = int(min(t, config.ACTION_WAIT_S) * 1000)
         name = tool.replace("agent_browser_", "")
         if name == "open":
-            return self.op("goto", {"url": a["url"], "timeout": int(t * 1000)}, t)
+            return self.op("goto", {"url": a["url"], "timeout": int(t * 1000), "until": a.get("until")}, t)
         if name == "snapshot":
             raw = self.op("snapshot", {"full": True}, t)
             return convert_snapshot(raw, bool(a.get("interactive", True)), main_only=bool(a.get("selector")))

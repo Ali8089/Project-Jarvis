@@ -184,7 +184,7 @@ def main():
         ("plan: notepad", "open notepad and type hello world"),
         ("long: paused command", ["open notepad and", "type hello world"]),
         ("app: spotify", "play about you on spotify"),
-        ("row: whatsapp", "click the chat with daniel bhai on whatsapp"),
+        ("row: whatsapp", "click the chat with usman bhai on whatsapp"),
     ]
     rows = []
     for name, cmd in cases:

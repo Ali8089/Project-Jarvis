@@ -6,6 +6,7 @@ that needs a sign-in stays off until the sign-in is there, even with its list sa
 Jarvis decides what needs a yes (sending, deleting, sharing, inviting) - never the server.
 """
 
+import html
 import json
 import os
 import re
@@ -128,7 +129,7 @@ def _close_idle() -> None:
     while True:
         time.sleep(30)
         with _lock:
-            for name in [n for n, (_, used) in _running.items() if time.time() - used > IDLE_S]:
+            for name in [n for n, (_, used) in _running.items() if time.time() - used > (IDLE_S if "url" not in SERVERS[n] else 3600)]:
                 _running.pop(name)[0].stop()
             if not _running:
                 return
@@ -178,7 +179,36 @@ def call(server: str, tool: str, args: dict) -> str:
         LAST_ERROR[server] = str(exc)[:160]
         return f"ERROR[{server.upper()}]: could not run ({type(exc).__name__}: {str(exc)[:200]})"
     LAST_ERROR.pop(server, None)
-    return out or "(done, nothing returned)"
+    return _compact(out) or "(done, nothing returned)"
+
+
+# said of every mail, event and file, and of no use to a reader
+_NOISE = {"historyId", "internalDate", "sizeEstimate", "viewUrl", "addressDisplayNames", "etag", "kind", "iCalUID", "sequence",
+          "nextPageToken", "resultCountEstimate", "messageCount", "iconLink", "thumbnailLink", "htmlLink"}
+
+
+def _compact(text: str) -> str:
+    """A service's JSON without its padding, one item a line: ten mails fit in one look instead of four."""
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return text
+
+    def lean(x):
+        if isinstance(x, dict):
+            return {k: v for k, v in ((k, lean(v)) for k, v in x.items() if k not in _NOISE) if v not in (None, "", [], {})}
+        if isinstance(x, list):
+            return [lean(v) for v in x]
+        return html.unescape(x) if isinstance(x, str) else x
+
+    def line(x) -> str:
+        return json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+
+    data = lean(data)
+    if isinstance(data, dict):
+        return "\n".join(f"{k}:\n" + "\n".join(map(line, v)) if isinstance(v, list) else f"{k}: {v if isinstance(v, str) else line(v)}"
+                         for k, v in data.items())
+    return "\n".join(map(line, data)) if isinstance(data, list) else text
 
 
 def reads_only(name: str) -> bool:

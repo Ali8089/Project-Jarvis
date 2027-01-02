@@ -24,6 +24,8 @@ Set JARVIS_WEB_MODE to choose; JARVIS_WEB=0 turns the layer off (old way).
 import collections.abc
 import contextlib
 import functools
+import html.parser
+import json
 import os
 import re
 import shutil
@@ -31,9 +33,11 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-from . import cancel, config, ego
+from . import cancel, config, ego, safety
 from .mcp_client import MCPError, MCPServer
 
 CHROME = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
@@ -50,7 +54,7 @@ _local = threading.local()  # this thread's mode override and task state
 def _new_state() -> dict:
     return {"collected": [], "urls": {}, "mode_now": {"mode": None, "user_failed_ts": 0.0},
             "last": {"refs": {}, "ts": 0.0, "url": ""}, "cutoff": {"at": None}, "tab": {"id": None, "ego": None},
-            "reads": {}, "notes": []}  # reads/notes: what this task read, for research notes
+            "reads": {}, "notes": [], "slot": 0}  # reads/notes: what this task read, for research notes
 
 
 _FOREGROUND = _new_state()  # shared by the foreground: the voice loop uses a new thread per request
@@ -123,6 +127,44 @@ def use_mode(mode: str):
         _local.mode, _local.state = before
 
 
+@contextlib.contextmanager
+def quick():
+    """Computer use mode, in Ego: inside the block a page counts as open once it can be used, not when every picture and
+    advert has loaded."""
+    _local.until = {"until": "domcontentloaded"} if _mode() == "ego" else {}
+    try:
+        yield
+    finally:
+        _local.until = {}
+
+
+def _built() -> None:
+    """In quick(): give a page that builds itself (YouTube) time to show its words; a plain page passes at once."""
+    if not getattr(_local, "until", None):
+        return
+    size, same, end = -1, 0, time.time() + 3
+    while time.time() < end and not cancel.requested():
+        try:
+            now, scripts, busy = _js("JSON.stringify([document.body ? document.body.innerText.length : 0, document.scripts.length, "
+                                     "document.readyState == 'loading'])")
+        except (MCPError, ValueError, TypeError):
+            now, scripts, busy = -1, 1, True
+        # a live page (chat, adverts) never stands quite still: once it has its words, small changes do not count
+        same = same + 1 if abs(now - size) <= size * (0.08 if now > 600 else 0.02) and not busy else 0
+        if not busy and (not scripts or same >= (2 if now > 600 else 8)):
+            return
+        size = now
+        time.sleep(0.12)
+
+
+PLAIN = False  # a server: pages come over plain HTTP, there is no browser
+
+
+def use_slot(slot: int) -> None:
+    """Which side-by-side job this thread is (inside use_mode("background"))."""
+    _local.state["slot"] = slot
+
+
 def available() -> bool:
     return os.environ.get("JARVIS_WEB", "1") != "0" and (shutil.which("agent-browser") is not None or ego.available())
 
@@ -162,17 +204,24 @@ def _server(mode: str) -> MCPServer:
         if tab["ego"] is None:
             tab["ego"] = ego.EgoBridge(f"Jarvis task {threading.get_ident() % 100000}")
         return tab["ego"]
+    # jobs running side by side each get their own headless browser: one job's reads never meet another's clicks
+    slot = _state("slot") if mode == "background" else 0
+    name = f"{mode}-{slot}" if slot else mode
     with _servers_lock:
-        srv = _servers.get(mode)
+        srv = _servers.get(name)
         if srv is None and mode == "ego":
-            srv = _servers[mode] = ego.EgoBridge("Jarvis")
+            srv = _servers[name] = ego.EgoBridge("Jarvis")
         if srv is None:
             env = {k: v for k, v in _env_for(mode).items() if v}
+            if slot:  # sign-ins live in the first one only
+                env["AGENT_BROWSER_SESSION"] += f"-{slot}"
+                env["AGENT_BROWSER_PROFILE"] += f"-{slot}"
+                os.makedirs(env["AGENT_BROWSER_PROFILE"], exist_ok=True)
             # actions (click, fill...) on a missing element fail after this, not 30 s;
             # page loads have their own 30 s limit (_load)
             env["AGENT_BROWSER_DEFAULT_TIMEOUT"] = str(int(config.ACTION_WAIT_S * 1000))
             # all tools: the default "core" set leaves out upload (CVs, attachments)
-            srv = _servers[mode] = MCPServer(f"browser-{mode}", ["agent-browser", "mcp", "--tools", "all"], env=env, timeout=30)
+            srv = _servers[name] = MCPServer(f"browser-{name}", ["agent-browser", "mcp", "--tools", "all"], env=env, timeout=30)
         return srv
 
 
@@ -226,18 +275,18 @@ def _tabs() -> list:
         return [m.groupdict() for m in map(_TAB.match, raw.splitlines()) if m]
 
 
-# Background tasks share one headless browser: each gets its own tab, and this
-# lock keeps "switch to my tab + do the step" in one piece.
-_bg_lock = threading.RLock()
+# Background threads in one slot share a headless browser (a job and its helpers): each gets its own tab, and the
+# slot's lock keeps "switch to my tab + do the step" in one piece. Other slots have their own browser and never wait.
+_bg_locks = collections.defaultdict(threading.RLock)
 
 
 @contextlib.contextmanager
 def _own_tab():
     """In background mode, act on this task's own tab (opened on first use)."""
-    if _mode() != "background" or _bg_ego():  # an Ego task space has its own current tab
+    if PLAIN or _mode() != "background" or _bg_ego():  # an Ego task space has its own current tab
         yield
         return
-    with _bg_lock:
+    with _bg_locks[_state("slot")]:
         tab = _state("tab")
         if tab["id"] is not None:
             try:
@@ -270,7 +319,7 @@ def close_tab(keep: bool = False) -> None:
         return
     if tab["id"] is None:
         return
-    with _bg_lock:
+    with _bg_locks[_state("slot")]:
         try:
             _call("agent_browser_tab_close", {"tab": tab["id"]})
         except MCPError:
@@ -369,13 +418,23 @@ def _remember(snapshot: str) -> None:
             u = re.search(r"\[ref=%s,[^\]]*?url=([^\],\s]+)" % m.group("ref"), line)
             if u:
                 _URLS[m.group("ref")] = u.group(1)
+            else:
+                _URLS[m.group("ref")] = ""  # an older page may have had a link with this number
     _last.update(refs=refs, ts=time.time())
+
+
+def _lines(snap: str) -> list:
+    """In quick() without nameless elements: they pushed the page's real ones off the end of the list."""
+    lines = snap.splitlines()
+    if getattr(_local, "until", None):
+        lines = [l for l in lines if '"' in l or re.match(r"\s*- (?:textbox|searchbox|combobox|checkbox|radio)\b", l)]
+    return lines
 
 
 def snapshot(interactive: bool = True, max_lines: int = 80) -> str:
     out = _call("agent_browser_snapshot", {"interactive": interactive, "compact": True})
     _remember(out)
-    lines = out.splitlines()
+    lines = _lines(out)
     if len(lines) > max_lines:
         lines = lines[:max_lines] + [f"... ({len(lines) - max_lines} more elements; scroll or read to see more)"]
     return "\n".join(lines)
@@ -395,17 +454,17 @@ def title_url() -> tuple:
 
 
 _MAIN_SELECTORS = ("main", "[role=main]", "#content", "#main", "article")
+_FIND_MAIN = json.dumps(list(_MAIN_SELECTORS)) + ".find(s => document.querySelector(s)) || ''"
 
 
-def _main_snapshot(max_lines: int) -> str:
+def _main_snapshot(max_lines: int, found: str = None) -> str:
     """The page's MAIN area, clickable things with refs. A full snapshot of a real
     page starts with 60+ lines of menus, so the job links fell off the end and
     the model guessed ref numbers (clicking "Back end" instead of a job)."""
-    import json as _json
     try:
         # find the main area with one quick check (a selector that does not
         # match made agent-browser wait before failing)
-        found = _js(_json.dumps(list(_MAIN_SELECTORS)) + ".find(s => document.querySelector(s)) || ''")
+        found = _js(_FIND_MAIN) if found is None else found
     except MCPError:
         found = ""
     for sel in ([found] if isinstance(found, str) and found else []):
@@ -415,7 +474,7 @@ def _main_snapshot(max_lines: int) -> str:
             continue
         if out.strip() and len(out.splitlines()) >= 3:
             _remember(out)
-            lines = out.splitlines()
+            lines = _lines(out)
             more = f"\n... ({len(lines) - max_lines} more; scroll or read for the rest)" if len(lines) > max_lines else ""
             return "(main content)\n" + "\n".join(lines[:max_lines]) + more
     return snapshot(True, max_lines)
@@ -425,9 +484,13 @@ def page_state(max_lines: int = 120) -> str:
     """Title, address and the page's clickable elements with refs (what the model acts on)."""
     follow_user_tab()
     with _own_tab():
-        t, u = title_url()
+        found = None
+        try:  # in one question: a page that is still loading takes seconds to answer each
+            t, u, found = map(str, _js(f"JSON.stringify([document.title, location.href, {_FIND_MAIN}])"))
+        except (MCPError, ValueError, TypeError):
+            t, u = title_url()
         _last["url"] = u
-        return f"[page now] {t}  <{u}>  ({which_chrome()})\n" + _main_snapshot(max_lines)
+        return f"[page now] {t}  <{u}>  ({which_chrome()})\n" + _main_snapshot(max_lines, found)
 
 
 def name_of(target: str) -> str:
@@ -627,10 +690,79 @@ def _obscura_text(url: str) -> str:
     return r.stdout if r.returncode == 0 else ""
 
 
+class _PublicOnly(urllib.request.HTTPRedirectHandler):
+    """A public page may not send the reader on to this machine or its network (a server's own settings live there)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        from . import tools
+        if tools._public_address(newurl):
+            raise MCPError("that page redirects to a private address, which is not read")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class _Words(html.parser.HTMLParser):
+    """A page's text, without its scripts, menus and footers."""
+    SKIP = {"script", "style", "noscript", "svg", "template", "nav", "footer", "button", "select"}
+    LINE = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "table", "title", "dt", "dd"}
+
+    def __init__(self, skip: set):
+        super().__init__(convert_charrefs=True)
+        self.out, self.skip, self.inside = [], skip, []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.skip:
+            self.inside.append(tag)
+        elif tag in self.LINE:
+            self.out.append("\n")
+        elif tag in ("td", "th"):
+            self.out.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in self.inside:  # one left open inside it ends with it
+            while self.inside.pop() != tag:
+                pass
+        elif tag in self.LINE:
+            self.out.append("\n")
+
+    def handle_data(self, data):
+        if not self.inside:
+            self.out.append(data)
+
+    @classmethod
+    def of(cls, page: str) -> str:
+        for skip in (cls.SKIP, {"script", "style"}):  # a page that is all menu is given whole
+            reader = cls(skip)
+            reader.feed(page)
+            reader.close()
+            lines = (" ".join(l.split()) for l in "".join(reader.out).split("\n"))
+            text = "\n".join(l for l in lines if l)
+            if len(text) >= 200:
+                break
+        return text
+
+
+def _plain_text(url: str) -> str:
+    from . import tools
+    why = tools._public_address(url)
+    if why:
+        raise MCPError(why)
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; Jarvis)"})
+    try:
+        with urllib.request.build_opener(_PublicOnly).open(req, timeout=config.LOAD_WAIT_S) as r:
+            raw = r.read(2_000_000).decode(r.headers.get_content_charset() or "utf-8", "replace")
+    except MCPError:
+        raise
+    except Exception as exc:
+        raise MCPError(f"could not fetch it: {type(exc).__name__} {getattr(exc, 'code', '')}".strip())
+    return _Words.of(raw)
+
+
 def _fetch_one(url: str) -> str:
     """One page's text over HTTP, without opening it in Chrome."""
     if not re.match(r"https?://", url, re.I) or re.search(r"[\s\x00-\x1f\x7f-\x9f]", url):
         raise MCPError("only http(s) addresses can be fetched")
+    if PLAIN:
+        return _plain_text(url)
     if _mode() == "background" and os.path.isfile(OBSCURA):
         text = _obscura_text(url)
         if len(text) >= 200:
@@ -646,6 +778,8 @@ def _fetch_one(url: str) -> str:
     if r.returncode != 0:
         why = (r.stderr or r.stdout or "").strip().splitlines()
         raise MCPError(why[0][:120] if why else f"exit code {r.returncode}")
+    if len(r.stdout) < 200 and os.path.isfile(OBSCURA):  # a page drawn by its scripts comes back nearly empty
+        return _obscura_text(url) or r.stdout
     return r.stdout
 
 
@@ -785,6 +919,37 @@ def _state_while_loading() -> str:
         _cutoff["at"] = None
 
 
+def _page_text() -> tuple:
+    """(address, visible lines), or ('', []) when the page cannot be asked."""
+    try:
+        url, text = _js("JSON.stringify([location.href, document.body ? document.body.innerText : ''])")
+        return url, [l.strip() for l in str(text).splitlines() if l.strip()]
+    except Exception:
+        return "", []
+
+
+def _new_message(before: tuple, slow: bool) -> str:
+    """Text that appeared on the same page after a press ("Booked", "Please fill in your name"). The element
+    list after a press has no such messages, so the model pressed again. slow: give the page a moment."""
+    for attempt in range(2 if slow else 1):
+        if attempt:
+            time.sleep(0.8)
+        url, lines = _page_text()
+        if not before[0] or url != before[0]:
+            return ""  # another page: its state is shown anyway
+        new = [l for l in lines if l not in set(before[1])]
+        if new:
+            return "; the page now says: " + " | ".join(l[:150] for l in new[:4])
+    return ""
+
+
+# what Enter would press right now: the button itself, or the submit button of the form being typed in
+_ENTER_PRESSES = ("(()=>{const e=document.activeElement;if(!e||e.tagName==='TEXTAREA'||e.tagName==='A'||e.isContentEditable)"
+                  "return '';const b=e.tagName==='BUTTON'||e.type==='submit'||e.type==='button'?e:e.form&&e.form.querySelector("
+                  "'button:not([type]),button[type=submit],input[type=submit],input[type=image]');"
+                  "return b?(b.innerText||b.value||b.getAttribute('aria-label')||''):''})()")
+
+
 def run(steps: list, guard_fn=None) -> str:
     """Run web steps; returns one line per step and the page state afterwards.
 
@@ -799,6 +964,7 @@ def run(steps: list, guard_fn=None) -> str:
         do = str(step.get("do", "")).strip().lower()
         t0 = time.perf_counter()
         label, note, failed = do, "ok", False
+        at = title_url()[1] if getattr(_local, "until", None) else ""
         if cancel.requested():
             log.append(f"{i}. {do} -> FAILED: stopped by the user (0 ms)")
             log.append(f"plan stopped at step {i}.")
@@ -821,7 +987,7 @@ def run(steps: list, guard_fn=None) -> str:
                         "https://www.google.com/search?q=" + re.sub(r"\s+", "+", url)
                 label = f"open {url!r}"
                 _forget()
-                note = "ok — " + _load("the page", "agent_browser_open", {"url": url}).splitlines()[0][:120]
+                note = "ok — " + _load("the page", "agent_browser_open", {"url": url, **getattr(_local, "until", {})}).splitlines()[0][:120]
                 _last["url"] = url  # a read in this same plan belongs to this page
                 # a site's automatic "Just a moment..." check often clears by itself: wait for it
                 # (never interact with it); if it stays, the step reports the human check
@@ -845,17 +1011,21 @@ def run(steps: list, guard_fn=None) -> str:
                     raise MCPError(f"the site shows a human-verification check ({t_now!r}) - ask the user to complete it in Chrome")
             elif do == "click":
                 before = title_url()[1]
+                shown = _page_text()
                 _o, ref = _act("agent_browser_click", str(step.get("target", "")))
-                label = f"click {ref} {name_of(ref)!r}"
-                link = _URLS.get(ref.lstrip("@"))
+                pressed = name_of(ref)
+                label = f"click {ref} {pressed!r}"
+                link = urllib.parse.urljoin(before, _URLS.get(ref.lstrip("@")) or "")  # sites also write "/watch?v=..."
                 _forget()
                 _settle()
                 now = title_url()[1]
                 _last["url"] = now or _last["url"]
-                if link and now == before and link.split("#")[0] != before.split("#")[0]:
+                if link.startswith("http") and now == before and link.split("#")[0] != before.split("#")[0]:
                     _load("the page", "agent_browser_open", {"url": link})  # the click did not take: go to its address
                     _last["url"] = link
                     note = f"ok — opened its link {link}"
+                else:
+                    note += _new_message(shown, safety.takes_button(pressed))
             elif do == "fill":
                 # models put the text in "value" as often as in "text"
                 _txt = str(step.get("text") or step.get("value") or "")
@@ -908,11 +1078,15 @@ def run(steps: list, guard_fn=None) -> str:
                             mine = [x for sp in _call("agent_browser_user_tabs") for x in sp.get("titles", [])]
                             if mine:
                                 note += "; the user's own open tabs: " + "; ".join(m[:50] for m in mine[:8]) + \
-                                        " (to work in one the user asked for: the user_tab step)"
+                                        " (to work in one the user asked for: the user_tab step. Ego does not let you close or " \
+                                        "switch these: when the user wants that, tell them so in one sentence)"
                         except MCPError:
                             pass
                 elif do == "close_tabs":
-                    keep = [t for t in tabs if t["cur"]] if not want else [t for t in tabs if want in t["title"].lower()]
+                    keep = [t for t in tabs if t["cur"]] if not want else \
+                        [t for t in tabs if want in t["title"].lower() or want in t["url"].lower()]
+                    if want and not keep:  # it used to close every tab, the wanted one's look-alike included
+                        raise MCPError(f"no tab matching {step.get('target')!r} to keep, so none were closed")
                     gone = [t for t in tabs if t not in keep and not t.get("user")]  # the user's own tabs stay
                     for t in gone:
                         _call("agent_browser_tab_close", {"tab": t["id"]})
@@ -932,10 +1106,21 @@ def run(steps: list, guard_fn=None) -> str:
                 key = str(step.get("keys") or step.get("key") or "Enter")
                 key = "+".join(k.capitalize() if len(k) > 1 else k for k in key.replace(" ", "").split("+"))
                 label = f"press {key}"
+                enter = key.lower() in ("enter", "return")
+                button = ""
+                if enter:
+                    try:
+                        button = " ".join(str(_js(_ENTER_PRESSES)).split())
+                    except Exception:
+                        button = ""
+                    if safety.takes_button(button):  # a press like that is checked: it has to be a click
+                        raise MCPError(f"Enter here would press {button!r}: click that button instead")
+                    shown = _page_text()
                 _call("agent_browser_press", {"key": key.replace("Ctrl", "Control")})
-                if key.lower() in ("enter", "return"):
+                if enter:
                     _forget()
                     _settle()
+                    note += _new_message(shown, False)
             elif do == "user_tab":
                 if _mode() != "ego":
                     raise MCPError("user_tab works in Ego only")
@@ -1074,6 +1259,8 @@ def run(steps: list, guard_fn=None) -> str:
             note, failed = f"FAILED: {str(exc)[:200]}", True
         finally:
             held.close()
+        if not failed and (do in ("open", "goto", "back") or do in ("click", "press") and title_url()[1] != at):
+            _built()
         ms =round((time.perf_counter() - t0) * 1000)
         log.append(f"{i}. {label} -> {note} ({ms} ms)")
         if failed:

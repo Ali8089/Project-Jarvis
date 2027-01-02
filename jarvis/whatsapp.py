@@ -46,7 +46,7 @@ def resolve(to: str) -> str:
 
 def _named_by_user(name: str, user_text: str) -> bool:
     """Did the user's own words name this person? Every word of the name the user
-    gave must be there ('message Omar' allows 'Omar', not 'Omar Khan' they never said)."""
+    gave must be there ('message Ahmed' allows 'Ahmed', not 'Ahmed Khan' they never said)."""
     said = set(_norm(user_text).split())
     words = _norm(name).split()
     return bool(words) and all(w in said for w in words)

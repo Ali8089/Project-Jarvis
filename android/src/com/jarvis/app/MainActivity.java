@@ -34,6 +34,7 @@ import java.util.regex.Pattern;
 public class MainActivity extends Activity {
     private static final String MICROPHONE = android.Manifest.permission.RECORD_AUDIO;
     private WebView web;
+    private String shown = "";  // the link of the page on screen: the laptop's or the cloud's
     private PermissionRequest waiting;  // the page's ask for the microphone, while the owner is being asked
 
     @Override
@@ -42,7 +43,7 @@ public class MainActivity extends Activity {
         getWindow().setStatusBarColor(Color.BLACK);
         getWindow().setNavigationBarColor(Color.BLACK);
         String link = saved();
-        if (link.isEmpty()) setup(null); else open(link);
+        if (link.isEmpty()) setup(null); else choose();
         shared(getIntent());
     }
 
@@ -54,6 +55,59 @@ public class MainActivity extends Activity {
 
     private String saved() {
         return getSharedPreferences("jarvis", MODE_PRIVATE).getString("link", "");
+    }
+
+    private String cloud() {
+        return getSharedPreferences("jarvis", MODE_PRIVATE).getString("cloud", "");
+    }
+
+    /** The laptop when it answers, otherwise the cloud. */
+    private void choose() {
+        final String link = saved(), cloud = cloud();
+        if (cloud.isEmpty() || cloud.equals(link)) {
+            open(link);
+            return;
+        }
+        LinearLayout box = column();
+        box.addView(text("J.A.R.V.I.S", 30, Color.WHITE));
+        box.addView(text("Looking for your laptop\u2026", 15, Color.LTGRAY));
+        setContentView(box);
+        new Thread(() -> {
+            final boolean on = answers(link);
+            runOnUiThread(() -> {
+                if (!isDestroyed()) open(on ? link : cloud);
+            });
+        }).start();
+    }
+
+    private static boolean answers(String link) {
+        try {
+            java.net.HttpURLConnection http = (java.net.HttpURLConnection)
+                    new java.net.URL("https://" + Uri.parse(link).getHost() + "/manifest.webmanifest").openConnection();
+            http.setConnectTimeout(6000);
+            http.setReadTimeout(6000);
+            boolean there = http.getResponseCode() == 200;
+            http.disconnect();
+            return there;
+        } catch (java.io.IOException e) {
+            return false;  // off, asleep or out of reach
+        }
+    }
+
+    /** From the cloud's page back to the laptop's, which has the voice and the screen, once the laptop answers. */
+    private void back(final boolean asked) {
+        if (web == null || shown.isEmpty() || shown.equals(saved())) return;
+        new Thread(() -> {
+            final boolean on = answers(saved());
+            runOnUiThread(() -> {
+                if (isDestroyed() || shown.equals(saved())) return;
+                if (on && asked) open(saved());
+                else if (on) web.evaluateJavascript("document.getElementById('task').value", typed -> {
+                    if ("\"\"".equals(typed) && !isDestroyed() && !shown.equals(saved())) open(saved());  // never lose what is being typed
+                });
+                else if (asked) Toast.makeText(this, "The laptop does not answer. Is it awake, with Jarvis on?", Toast.LENGTH_LONG).show();
+            });
+        }).start();
     }
 
     /** The pairing link inside a piece of text, or null. Only the laptop's own Tailscale address is accepted. */
@@ -98,12 +152,20 @@ public class MainActivity extends Activity {
             if (link == null) Toast.makeText(this, "That is not a Jarvis pairing link", Toast.LENGTH_LONG).show();
             else pair(link);
         }));
-        if (!saved().isEmpty()) box.addView(button("TRY AGAIN", () -> open(saved())));
+        if (!saved().isEmpty()) box.addView(button("TRY AGAIN", this::choose));
         setContentView(box);
     }
 
     private void open(final String link) {
+        // reminders ring from the phone itself, so it must be allowed to show them
+        if (android.os.Build.VERSION.SDK_INT >= 33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 2);
+        Reminders.watch(this);
+        Live.start(this);
+        refresh();
         if (web != null) web.destroy();
+        shown = link;
         final String laptop = Uri.parse(link).getHost();
         web = new WebView(this);
         web.setBackgroundColor(Color.BLACK);
@@ -144,14 +206,50 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] names, int[] results) {
-        if (waiting == null) return;
+        if (code != 1 || waiting == null) return;
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED)
             waiting.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
         else waiting.deny();
         waiting = null;
     }
 
+    private void refresh() {
+        new Thread(() -> Reminders.sync(this)).start();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        refresh();
+        back(false);
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        refresh();  // a reminder asked for just before leaving
+    }
+
     private class Bridge {
+        /** The page says something finished: it may have set or cancelled a reminder. */
+        @JavascriptInterface
+        public void sync() {
+            refresh();
+        }
+
+        /** The cloud's page: the owner wants the laptop's. */
+        @JavascriptInterface
+        public void laptop() {
+            runOnUiThread(() -> back(true));
+        }
+
+        /** The laptop's page says where the cloud is. */
+        @JavascriptInterface
+        public void cloud(String link) {
+            if (pairing(link) != null && !pairing(link).equals(saved()))
+                getSharedPreferences("jarvis", MODE_PRIVATE).edit().putString("cloud", pairing(link)).apply();
+        }
+
         /** A finished file from the laptop, saved to Downloads. */
         @JavascriptInterface
         public void save(String name, String base64) {

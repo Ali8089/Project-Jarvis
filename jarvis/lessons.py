@@ -11,14 +11,15 @@ import re
 import threading
 import time
 
-from . import memory
+from . import memory, recipes
 
 ON = True  # tests and benchmarks switch it off
-SIMILAR = 0.75  # how alike two requests must be for a lesson to be shown
+SIMILAR = 0.45  # how alike two requests must be (measured: same kind of task mostly 0.46+, unrelated 0.25 or less)
+SAID = 10       # the owner's latest comments, shown with every task
 STEP = 0.3  # one reviewer verdict
 LONG = 6  # a job of this many steps is worth writing down how it was done
 _last = {"said": "", "at": 0.0}
-_CORRECTION = re.compile(r"^\W*(no\b|nope|wrong\b|that'?s (wrong|not)|not what|not that|try again|i (said|asked|meant)|"
+_CORRECTION = re.compile(r"^\W*(no\b(?!\W+(?:problem|thanks|thank you|worries|need)\b)|nope|wrong\b|that'?s (wrong|not)|not what|not that|try again|i (said|asked|meant)|"
                          r"you (didn'?t|did not)|nahi\b|galat\b)", re.I)
 
 REVIEW_PROMPT = """You check another agent's finished task. You see only the request, its steps with their results, and its answer.
@@ -66,6 +67,8 @@ def add(request: str, text: str, score: float, by: str, evidence: str = "", howt
     """A new lesson, or the same task's lesson updated (one per near-identical request)."""
     same = next((m for m in _matches(request) if m[0] >= 0.95), None)
     with _db() as conn:
+        if same is not None and by != "owner" and conn.execute("SELECT by FROM lessons WHERE id=?", (same[1],)).fetchone()[0] == "owner":
+            return  # what the owner said about a task is never replaced by the reviewer's view
         if same is None:
             conn.execute("INSERT INTO lessons (request, text, score, by, evidence, howto, vec, ts) VALUES (?,?,?,?,?,?,?,?)",
                          (request[:500], text[:300], score, by, evidence[:2000], howto[:1500],
@@ -80,14 +83,20 @@ def relevant(request: str, k: int = 2) -> str:
     """Lines for the prompt about similar past tasks, or ''."""
     if not ON or not (request or "").strip():
         return ""
+    with _db() as conn:  # what the owner asked for in their own words holds for other tasks too
+        said = conn.execute("SELECT evidence, request FROM lessons WHERE by='owner' AND evidence!='' ORDER BY ts DESC "
+                            "LIMIT ?", (SAID,)).fetchall()
+    told = "".join(f"\n- {comment[:300]} (said about: {asked[:80]})" for comment, asked in said)
+    if told:
+        told = "\n\n[The user's own instructions from earlier tasks - follow each wherever it applies]" + told
     found = [m for m in _matches(request) if m[3]][:k]
     if not found:
-        return ""
+        return told
     lines = [f"- {'worked' if m[3] > 0 else 'went wrong'}: {m[2]}" for m in found]
     howto = next((m[4] for m in found if m[4] and m[3] > 0), "")  # a saved skill, only while it still scores well
     if howto:
         lines.append("How a similar job was done before:\n" + howto)
-    return "\n\n[Lessons from similar past tasks]\n" + "\n".join(lines)
+    return told + "\n\n[Lessons from similar past tasks]\n" + "\n".join(lines)
 
 
 def heard(said: str) -> None:
@@ -98,12 +107,15 @@ def heard(said: str) -> None:
         return
     again = len(said) > 12 and _close(*memory.embed([before, said])) >= 0.93
     if again or _CORRECTION.search(said):
+        recipes.forget(before)
         add(before, f"The user had to ask again or correct this: \"{said[:120]}\"", -STEP, "owner-again")
 
 
 def feedback(request: str, good: bool, comment: str = "") -> None:
     """The owner's thumbs (and comment): overrides the reviewer."""
     text = comment.strip() or ("The way this was done was right." if good else "The owner was not happy with how this was done.")
+    if not good:
+        recipes.forget(request)  # a saved routine must not replay what the owner did not like
     add(request, text, 1.0 if good else -1.0, "owner", comment)
 
 

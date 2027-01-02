@@ -6,6 +6,7 @@ at startup and hands the values to the rest of the program.
 """
 
 import os
+import time
 from pathlib import Path
 
 # The project folder (the one that contains main.py and .env)
@@ -42,7 +43,7 @@ TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY", "").strip()  # web search with
 WHATSAPP_SELF = os.environ.get("WHATSAPP_SELF", "").strip()
 
 # Optional: free NVIDIA Nemotron endpoint (build.nvidia.com). Fast first provider.
-# OpenRouter (OpenAI-compatible; Gemini/OpenAI/Anthropic models are region-blocked from some countries,
+# OpenRouter (OpenAI-compatible; Gemini/OpenAI/Anthropic models are region-blocked from Hong Kong,
 # but DeepSeek/GLM/Qwen/Mistral work). .env may name the key "openrouterKey".
 OPENROUTER_API_KEY = (os.environ.get("OPENROUTER_API_KEY") or os.environ.get("openrouterKey") or "").strip()
 OPENROUTER_BASE_URL = os.environ.get("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1").strip()
@@ -103,6 +104,8 @@ SHELL_JAIL = os.environ.get("JARVIS_SHELL_JAIL", "") == "1"
 WORK_DIR = Path(os.environ.get("JARVIS_WORK_DIR") or Path(
     os.environ.get("JARVIS_DOC_DIR") or Path.home() / "Documents" / "Jarvis") / "work").expanduser().resolve()
 
+CLOUD = os.environ.get("JARVIS_CLOUD", "") == "1"  # this is the Jarvis on the server (set by cloud.py)
+
 # Safety net: how many laps around the loop before we force a stop.
 MAX_TURNS = int(os.environ.get("JARVIS_MAX_TURNS", "12"))
 
@@ -120,3 +123,14 @@ def slow_load(what: str) -> str:
 RESULT_CAP = int(os.environ.get("JARVIS_RESULT_CAP", "6000") or 6000)
 # Earlier requests are kept whole up to this many characters (~12k tokens), older ones summarised.
 HISTORY_CHARS = int(os.environ.get("JARVIS_HISTORY_CHARS", "48000") or 48000)
+
+
+def put_in_place(temp, path) -> None:
+    """os.replace, tried again for a moment: Windows refuses it while something else (the antivirus) has the file open."""
+    for left in range(20, -1, -1):
+        try:
+            return os.replace(temp, path)
+        except PermissionError:
+            if not left:
+                raise
+            time.sleep(0.05)

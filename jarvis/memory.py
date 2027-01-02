@@ -3,7 +3,7 @@
 Everything is written to one SQLite file (memory.db), which stays the record:
 
     episode   every exchange: what you asked, what it answered
-    fact      things worth keeping: "the user prefers tea", "the wifi password is ..."
+    fact      things worth keeping: "Sam prefers tea", "the wifi password is ..."
     chunk     pieces of documents, for RAG (open-book answers)
 
 Searching goes through a vector database (LanceDB, the folder next to
@@ -18,7 +18,9 @@ word-hash vector — weaker, but the program still works.
 import hashlib
 import json
 import math
+import os
 import re
+import contextlib
 import sqlite3
 import threading
 import time
@@ -30,6 +32,7 @@ DB = config.ROOT / "memory.db"
 MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
 
 DIM = 384
+KEPT = ("fact", "past", "chunk", "note")  # everything but past conversations
 MIN_SCORE = 0.25  # recalled into a request only from here up
 _embedder = "unset"
 
@@ -69,7 +72,7 @@ def _unit(v) -> list:
 
 def embed(texts: list) -> list:
     """Vectors of length 1, so a dot product is their likeness (not every model returns them so)."""
-    model = _get_embedder()
+    model = None if LITE else _get_embedder()
     if model is not None:
         try:
             return [_unit(v) for v in model.embed(texts)]
@@ -101,7 +104,22 @@ def _add(kind: str, text: str, source: str = "") -> None:
         _invalidate_cache()  # a new fact must show up immediately
 
 
+_quiet = threading.local()
+
+
+@contextlib.contextmanager
+def no_episodes():
+    """This thread's exchanges are not remembered (a long job's rounds are Jarvis talking to itself)."""
+    before, _quiet.on = getattr(_quiet, "on", False), True
+    try:
+        yield
+    finally:
+        _quiet.on = before
+
+
 def remember_episode(user_text: str, answer: str) -> None:
+    if getattr(_quiet, "on", False):
+        return
     # Dedup: skip if the most recent episode is nearly identical.
     combined = f"You: {user_text}\nJarvis: {answer}"
     with _conn() as conn:
@@ -210,17 +228,53 @@ def _table():
     return table
 
 
-def search(query: str, k: int = 5, min_score: float = 0.0) -> list:
-    """The k most similar items to the query. Returns [(score, kind, source, text)]."""
+def facts_like(query: str, k: int = 8) -> list:
+    """[(id, text)] of the saved facts nearest to the query."""
+    with _conn() as conn:
+        ids = dict((t, i) for i, t in conn.execute("SELECT id, text FROM items WHERE kind='fact'"))
+    return [(ids[t], t) for _s, _k, _src, t in search(query, k, kinds=("fact",)) if t in ids]
+
+
+def replace_fact(fact_id: int, text: str) -> None:
+    """A fact that is no longer true: the new one takes its place, the old one is kept as past."""
+    with _conn() as conn:
+        row = conn.execute("SELECT text FROM items WHERE id=? AND kind='fact'", (fact_id,)).fetchone()
+    remember_fact(text)
+    if row and row[0] != text:
+        _add("past", row[0])
+        with _conn() as conn:  # last: SQLite gives a deleted last row's number to the next one, which the index would miss
+            conn.execute("DELETE FROM items WHERE id=?", (fact_id,))
+        _invalidate_cache()
+
+
+LITE = os.environ.get("JARVIS_LITE", "") == "1"  # a small server: no embedding model and no vector database
+
+
+def _search_lite(q: str, k: int, kinds) -> list:
+    qv = _unit(_hash_vector(q))
+    with _conn() as conn:
+        rows = conn.execute("SELECT kind, source, text FROM items ORDER BY id DESC LIMIT 2000").fetchall()
+    hits = [(sum(a * b for a, b in zip(qv, _unit(_hash_vector(t)))), kind, src or "", t)
+            for kind, src, t in rows if not kinds or kind in kinds]
+    return sorted(hits, key=lambda h: -h[0])[:k]
+
+
+def search(query: str, k: int = 5, min_score: float = 0.0, kinds: tuple = ()) -> list:
+    """The k most similar items to the query (of these kinds, or all). Returns [(score, kind, source, text)]."""
     q = (query or "").strip()
     if not q:
         return []
+    if LITE:
+        return [h for h in _search_lite(q, k, kinds) if h[0] >= min_score]
     qv = _vector(embed([q])[0])
     with _lock:
         table = _table()
         if table is None:
             return []
-        found = table.search(qv).distance_type("cosine").limit(k).to_list()
+        look = table.search(qv).distance_type("cosine")
+        if kinds:  # chosen before the nearest are taken: hundreds of conversations must not crowd out a fact
+            look = look.where("kind IN (%s)" % ",".join(f"'{kind}'" for kind in kinds), prefilter=True)
+        found = look.limit(k).to_list()
     hits = [(1.0 - float(r["_distance"]), r["kind"], r["source"], r["text"]) for r in found]
     return [h for h in hits if h[0] >= min_score]
 
@@ -230,15 +284,13 @@ def recall_text(query: str, k: int = 4, min_score: float = MIN_SCORE, episodes: 
 
     On this model a right memory typically scores about 0.36 and a wrong one 0.13.
     """
-    hits = search(query, k=k if episodes else k * 10, min_score=min_score)
-    if not episodes:
-        hits = [h for h in hits if h[1] != "episode"][:k]
+    hits = search(query, k=k, min_score=min_score, kinds=() if episodes else KEPT)
     if not hits:
         return ""
     lines = []
     for score, kind, source, text in hits:
         text = text.replace("\n", " ")[:400]
-        lines.append(f"- ({kind}{' ' + source if source else ''}) {text}")
+        lines.append(f"- ({'no longer true' if kind == 'past' else kind}{' ' + source if source else ''}) {text}")
     return "\n".join(lines)
 
 
@@ -248,8 +300,9 @@ _facts_cache = None
 _facts_ts = 0.0
 
 
-def facts_text(limit: int = 15) -> str:
-    """Every saved fact about the user — the standing profile, always in view.
+def facts_text(limit: int = 40, chars: int = 4000) -> str:
+    """The newest facts about the user — the standing profile, always in view. Older ones are
+    found by meaning when a request needs them (recall_text).
 
     Cached: facts rarely change, so we avoid a DB query on every turn.
     The cache is invalidated when a new fact is added (via _invalidate_cache).
@@ -261,7 +314,13 @@ def facts_text(limit: int = 15) -> str:
         rows = conn.execute(
             "SELECT text FROM items WHERE kind='fact' ORDER BY id DESC LIMIT ?", (limit,)
         ).fetchall()
-    _facts_cache = "\n".join("- " + r[0] for r in reversed(rows))
+    lines = []
+    for (text,) in rows:
+        chars -= len(text) + 3
+        if chars < 0:
+            break
+        lines.append("- " + text)
+    _facts_cache = "\n".join(reversed(lines))
     return _facts_cache
 
 

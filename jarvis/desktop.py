@@ -92,7 +92,7 @@ def _is_glyph(name: str) -> bool:
 # friendly key names -> the names SendKeys understands
 _SPECIAL = {
     "enter": "Enter", "esc": "Esc", "escape": "Esc", "tab": "Tab",
-    "space": "Space", "backspace": "Backspace", "delete": "Delete",
+    "space": "Space", "backspace": "Back", "delete": "Delete",
     "up": "Up", "down": "Down", "left": "Left", "right": "Right",
     "home": "Home", "end": "End", "pageup": "PageUp", "pagedown": "PageDown",
     "insert": "Insert", "printscreen": "Snapshot", "menu": "Apps",
@@ -286,12 +286,28 @@ def _top_windows():
     return auto.GetRootControl().GetChildren()
 
 
+def _program(win) -> str:
+    """The program a window belongs to, by file name: 'ego', 'chrome', 'notepad' ('' when it cannot be read)."""
+    k = ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    try:
+        p = ctypes.c_void_p(k.OpenProcess(0x1000, False, int(win.ProcessId)))  # QUERY_LIMITED_INFORMATION
+        if not p:
+            return ""
+        path, size = ctypes.create_unicode_buffer(600), ctypes.c_ulong(600)
+        done = k.QueryFullProcessImageNameW(p, 0, path, ctypes.byref(size))
+        k.CloseHandle(p)
+        return os.path.splitext(os.path.basename(path.value))[0].lower() if done else ""
+    except Exception:
+        return ""
+
+
 def _find_window(query: str):
     """Find a window by pid, then by TITLE, and only then by window class.
 
     Class matching last matters: every Chrome/Electron window has class
     Chrome_WidgetWin_1, so searching "chrome" by class picked the first such
-    window (the CodeEditor app) instead of the user's Chrome browser.
+    window (the WorkBuddy app) instead of the user's Chrome browser.
     """
     global _IN_SPOTIFY_SCAN
     q = (query or "").strip().lower()
@@ -336,6 +352,8 @@ def _find_window(query: str):
             score += 20
         if q in ("chrome", "google chrome") and "google chrome" in name:
             score += 30
+        if _program(w) == q:
+            score += 40  # "ego": Ego itself, not a page or a "Lego" window that has the letters in its title
         # Several windows of the same app tie on title ("... - Google Chrome").
         # Prefer the one already in front, then the topmost in z-order — never
         # an arbitrary one from the middle of the list.
@@ -345,6 +363,15 @@ def _find_window(query: str):
         except Exception:
             pass
         title_hits.append((score, w))
+    # "ego browser", "the ego window": a program whose title need not say its name
+    said = " ".join(x for x in q.split() if x not in ("the", "my", "browser", "window", "app"))
+    if said and (not title_hits or max(s for s, _ in title_hits) == 0):
+        for w in children:
+            try:
+                if w.Name and _program(w) == said != "explorer":  # explorer.exe is also the taskbar and the desktop
+                    return w
+            except Exception:
+                continue
     if title_hits:
         title_hits.sort(key=lambda t: -t[0])
         return title_hits[0][1]
@@ -706,6 +733,249 @@ def drag_path(win, points) -> str:
     return _with_focus(f"dragged through {len(screen)} points")
 
 
+# ---------------------------------------------------------------- computer use mode (jarvis/cu.py)
+def belongs(win, hwnd: int = None) -> bool:
+    """Is this window (the one in front by default) `win` itself or one of its dialogs?"""
+    user32 = ctypes.windll.user32
+    hwnd = user32.GetForegroundWindow() if hwnd is None else hwnd
+    return bool(hwnd) and win.NativeWindowHandle in (hwnd, user32.GetAncestor(hwnd, 3))  # GA_ROOTOWNER
+
+
+def alive(win) -> bool:
+    user32 = ctypes.windll.user32
+    return bool(user32.IsWindow(win.NativeWindowHandle) and user32.IsWindowVisible(win.NativeWindowHandle))
+
+
+def take_front(win) -> bool:
+    """Bring a window forward when Windows refuses focus_window (a notification popup keeps the front, live 30 Dec):
+    raise it and click an empty spot of its title bar, which does nothing else."""
+    from ctypes import wintypes
+
+    user32, hwnd = ctypes.windll.user32, ctypes.c_void_p(win.NativeWindowHandle)
+    for after in (-1, -2):  # topmost and back: above the others, without the keyboard
+        user32.SetWindowPos(hwnd, ctypes.c_void_p(after), 0, 0, 0, 0, 0x13)  # NOSIZE | NOMOVE | NOACTIVATE
+    time.sleep(0.15)
+    rect, hit = wintypes.RECT(), ctypes.c_size_t()
+    user32.GetWindowRect(hwnd, ctypes.byref(rect))
+    for y in (rect.top + 12, rect.top + 20):
+        for x in range(rect.right - 190, rect.left + 40, -25):
+            spot = ctypes.c_ssize_t(((y & 0xFFFF) << 16) | (x & 0xFFFF))
+            hit.value = 0
+            user32.SendMessageTimeoutW(hwnd, 0x84, None, spot, 2, 200, ctypes.byref(hit))  # WM_NCHITTEST
+            if hit.value == 2 and owns_point(win, x, y):  # HTCAPTION
+                click_at(x, y)
+                time.sleep(0.15)
+                return belongs(win)
+    return False
+
+
+def owns_point(win, x: int, y: int) -> bool:
+    """Is `win` (or its dialog) what a click at this screen position would hit?"""
+    user32 = ctypes.windll.user32
+    user32.WindowFromPoint.argtypes = [ctypes.wintypes.POINT]
+    user32.WindowFromPoint.restype = ctypes.c_void_p
+    hit = user32.WindowFromPoint(ctypes.wintypes.POINT(int(x), int(y)))
+    return bool(hit) and belongs(win, user32.GetAncestor(ctypes.c_void_p(hit), 2))  # GA_ROOT
+
+
+def label_at(x: int, y: int) -> str:
+    """The name of the control under a screen position, so a click there is judged like a click by name."""
+    try:
+        ctrl = auto.ControlFromPoint(int(x), int(y))
+        for _ in range(4):  # an icon inside a button has no name of its own
+            if ctrl is None or ctrl.ControlTypeName in ("WindowControl", "PaneControl", "DocumentControl"):
+                return ""
+            if (ctrl.Name or "").strip():
+                return ctrl.Name.strip()[:80]
+            ctrl = ctrl.GetParentControl()
+    except Exception:
+        pass
+    return ""
+
+
+_CANVAS = {}  # (window, its rectangle) -> the drawing area: found once, before a drawing covers it
+
+
+def _white_area(img):
+    """The big pure-white rectangle in a picture of a window, or None."""
+    import numpy as np
+    white = (np.asarray(img.convert("RGB")) == 255).all(axis=2)
+    h, w = white.shape
+    rows = np.flatnonzero(white.sum(axis=1) > 0.3 * w)
+    if len(rows) < 0.2 * h:
+        return None
+    runs = np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
+    rows = max(runs, key=len)
+    cols = np.flatnonzero(white[rows[0]:rows[-1] + 1].mean(axis=0) > 0.9)
+    if len(rows) < 0.2 * h or len(cols) < 0.3 * w:
+        return None
+    return int(cols[0]), int(rows[0]), int(cols[-1]) + 1, int(rows[-1]) + 1
+
+
+def canvas_rect(win):
+    """The drawing area of a paint program on the screen (left, top, right, bottom), or None."""
+    box = _rect(win)
+    key = (win.NativeWindowHandle, box)
+    for _d, _t, name, _v, ctrl in collect_ctrl(win, 700):
+        if "canvas" in (name or "").lower():
+            r = ctrl.BoundingRectangle
+            r = (max(r.left, box[0]), max(r.top, box[1]), min(r.right, box[2]), min(r.bottom, box[3]))
+            if r[2] - r[0] > 200 and r[3] - r[1] > 150:
+                return r
+    if key not in _CANVAS:
+        from . import vision
+        img = vision.crop(box)
+        area = _white_area(img) if img is not None else None
+        if not area:
+            return None
+        _CANVAS[key] = tuple(a + b for a, b in zip(area, (box[0], box[1]) * 2))
+    return _CANVAS[key]
+
+
+def shape_points(shape: dict) -> list:
+    """One shape as the path the pen follows, in 0-999 positions. ValueError when it makes no sense."""
+    import math
+    kinds = [k for k in ("line", "rect", "ellipse", "polyline", "polygon", "dot") if k in shape]
+    if len(kinds) != 1:
+        raise ValueError("each shape needs exactly one of line, rect, ellipse, polyline, polygon, dot")
+    kind, v = kinds[0], shape[kinds[0]]
+    try:
+        flat = [float(n) for p in v for n in (p if isinstance(p, (list, tuple)) else [p])]
+    except (TypeError, ValueError):
+        raise ValueError(f"{kind} needs numbers from 0 to 999")
+    size = {"line": 4, "rect": 4, "ellipse": 4, "dot": 2}.get(kind)
+    if (size and len(flat) != size) or len(flat) % 2 or (not size and len(flat) < 4):
+        raise ValueError(f"{kind} has the wrong number of positions")
+    if not all(math.isfinite(n) and -200 <= n <= 1200 for n in flat):
+        raise ValueError(f"{kind} is outside 0 to 999")
+    flat = [min(999.0, max(0.0, n)) for n in flat]
+    pts = list(zip(flat[::2], flat[1::2]))
+    if kind == "rect":
+        (x0, y0), (x1, y1) = pts
+        return [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    if kind == "ellipse":
+        (x0, y0), (x1, y1) = pts
+        cx, cy, rx, ry = (x0 + x1) / 2, (y0 + y1) / 2, abs(x1 - x0) / 2, abs(y1 - y0) / 2
+        n = max(16, min(60, int((rx + ry) / 5)))
+        return [(cx + rx * math.cos(2 * math.pi * i / n), cy + ry * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
+    return pts + [pts[0]] if kind == "polygon" else pts
+
+
+def _pointer(x: float, y: float) -> None:
+    """Real mouse-move input to a screen position (apps that read pointer input ignore SetCursorPos)."""
+    user32 = ctypes.windll.user32
+    vx, vy = user32.GetSystemMetrics(76), user32.GetSystemMetrics(77)
+    vw, vh = max(2, user32.GetSystemMetrics(78)), max(2, user32.GetSystemMetrics(79))
+    user32.mouse_event(0x0001 | 0x8000 | 0x4000, round((x - vx) * 65535 / (vw - 1)), round((y - vy) * 65535 / (vh - 1)), 0, 0)
+
+
+STROKE_STEP, STROKE_PAUSE, EDGE = 40, 0.002, 12  # pixels between pointer positions along a stroke, and the pause at each
+FILL_PEN, FILL_GAP = 4, 2.0  # colouring an area in: the pen's width, and the pixels between its lines
+
+
+def fill_strokes(outline: list, gap: float) -> list:
+    """Pen paths that colour in a closed outline, line by line from the top (screen pixels)."""
+    strokes, last = [], None  # last: the one span of the line above, while the pen can stay down
+    y, bottom = min(p[1] for p in outline) + gap / 2, max(p[1] for p in outline)
+    while y < bottom:
+        xs = sorted(x0 + (y - y0) * (x1 - x0) / (y1 - y0)
+                    for (x0, y0), (x1, y1) in zip(outline, outline[1:]) if (y0 <= y) != (y1 <= y))
+        spans = list(zip(xs[::2], xs[1::2]))
+        for a, b in spans:
+            if last and len(spans) == 1 and a <= last[1] and b >= last[0]:
+                strokes[-1] += [(b, y), (a, y)] if strokes[-1][-1][0] > (last[0] + last[1]) / 2 else [(a, y), (b, y)]
+            else:
+                strokes.append([(a, y), (b, y)])
+        last = spans[0] if len(spans) == 1 else None
+        y += gap
+    return strokes
+
+
+def _pen(win):
+    """The paint program's pen width slider, or None."""
+    try:
+        slider = next((e[4] for e in collect_ctrl(win, 700) if e[1] == "Slider" and e[2] == "Size"), None)
+        return slider and slider.GetRangeValuePattern()
+    except Exception:
+        return None
+
+
+def draw(win, area, shapes: list, width: float = FILL_PEN) -> str:
+    """Draw shapes with the pen that is selected: fast strokes, positions 0-999 across `area`; "fill" colours one in.
+    (drag_path glides slowly, which ordinary drags need; a picture has hundreds of strokes.)"""
+    global _OWN_INPUT_TS
+    left, top, right, bottom = area
+    try:
+        paths = [shape_points(s) for s in shapes]
+        width = min(60.0, max(1.0, float(width)))
+    except (ValueError, TypeError) as exc:
+        return f"ERROR[BAD_ARGS]: {exc}; nothing was drawn"
+    mouse, pen, set_to = ctypes.windll.user32.mouse_event, _pen(win), None
+
+    def at(v, low, high):  # 0 and 999 mean the picture's edge: go a little past it, so no gap is left there
+        return low - 4 if v <= 1 else high + 3 if v >= 998 else low + v * (high - low - 1) / 999
+
+    for n, (shape, path) in enumerate(zip(shapes, paths)):
+        pts = [(at(x, left, right), at(y, top, bottom)) for x, y in path]
+        fill = bool(shape.get("fill")) and pts[0] == pts[-1] and len(pts) > 3
+        want = FILL_PEN if fill else width
+        if pen and want != set_to:
+            pen.SetValue(want)
+            time.sleep(0.05)
+            set_to = want
+        strokes = [(pts, STROKE_STEP)]
+        if fill:  # a straight line needs only its ends
+            strokes += [(s, 10 ** 6) for s in fill_strokes(pts, FILL_GAP if pen else 1.0)]
+        for pts, stride in strokes:
+            if cancel.requested():
+                return f"FAILED: stopped by the user after {n} of {len(paths)} shapes"
+            if not belongs(win):
+                return f"FAILED: another window came to the front after {n} of {len(paths)} shapes"
+            # press down inside the edge (at the edge the pen would grab the handle that resizes the picture), then go out
+            start = (min(max(pts[0][0], left + EDGE), right - 1 - EDGE), min(max(pts[0][1], top + EDGE), bottom - 1 - EDGE))
+            if start != pts[0] and len(pts) > 1:
+                pts = [start] + pts
+            if not owns_point(win, *map(int, start)):
+                return f"FAILED: something covers the drawing area after {n} of {len(paths)} shapes"
+            _pointer(*start)
+            time.sleep(0.008)
+            try:
+                mouse(0x0002, 0, 0, 0, 0)  # left down
+                time.sleep(0.008)
+                for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                    steps = max(1, int(max(abs(x1 - x0), abs(y1 - y0)) / stride))
+                    for i in range(1, steps + 1):
+                        _pointer(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps)
+                        time.sleep(STROKE_PAUSE)
+            finally:
+                mouse(0x0004, 0, 0, 0, 0)  # always let go
+                _OWN_INPUT_TS = time.time()
+            time.sleep(0.008)
+    invalidate()
+    return f"drew {len(paths)} shapes"
+
+
+def type_path(ctrl, text: str) -> str:
+    """Type a path into a dialog's file name box as keys: dialogs ignore a value set from outside,
+    and the clipboard may hold a picture the owner wants."""
+    global _OWN_INPUT_TS
+    if not _wait_input_gap():
+        return "ERROR[USER_ACTIVE]: you are typing right now; not sending text"
+    ctrl.SetFocus()
+    time.sleep(0.05)
+    focus = focus_signature()
+    if not focus or not focus[1].lower().startswith("file name"):
+        return "ERROR[FOCUS]: the file name box did not take the cursor, so nothing was typed"
+    auto.SendKeys("{Ctrl}a", waitTime=0.05)
+    auto.SendKeys("".join({"{": "{{", "}": "}}"}.get(c, c) for c in text), interval=0.002, waitTime=0.1)
+    _OWN_INPUT_TS = time.time()
+    invalidate()
+    now = focus_signature()
+    if not now or now[2].strip().lower() != text.lower():
+        return f"ERROR[TYPED_WRONG]: the file name box shows {(now or ('', '', ''))[2]!r}"
+    return "typed the file name"
+
+
 def _hit_test(ctrl, x: int, y: int):
     """What is really under (x, y)?  (ok, error_code)."""
     try:
@@ -836,11 +1106,9 @@ def set_text_control(ctrl, text: str) -> str:
             return "ERROR[USER_ACTIVE]: you are typing right now; not sending text"
         ctrl.SetFocus()
         auto.SendKeys("{Ctrl}a", waitTime=0.05)
-        auto.SetClipboardText(text)
-        auto.SendKeys("{Ctrl}v", waitTime=0.05)
-        global _OWN_INPUT_TS
-        _OWN_INPUT_TS = time.time()
-        invalidate()
+        out = type_text(text, force=True)  # pastes, and gives the owner's clipboard back
+        if out.startswith("ERROR"):
+            return out
         return _with_focus(f"typed into {ctrl.Name!r}")
     except Exception as exc:
         return f"ERROR[SET_TEXT_FAILED]: could not set text: {exc}"
@@ -884,7 +1152,7 @@ def type_text(text: str, force: bool = False) -> str:
     """Type text into whatever has focus, via the clipboard so it is instant.
 
     The user's clipboard is saved and put back afterwards: Jarvis typing
-    "word" into Start search used to wipe a Acme Partners article the user had
+    "word" into Start search used to wipe a Goldman Sachs article the user had
     just copied, so the next paste put the word "word" into Word.
 
     force=True is for dictation: the user explicitly asked Jarvis to type what
@@ -977,6 +1245,20 @@ def _window_handles() -> set:
     return handles
 
 
+def _cannot_find(exe: str, handles: set) -> bool:
+    """Is one of these new windows Windows' own "cannot find 'x'" message? It is closed: a window that
+    appeared was taken for the app itself."""
+    user32 = ctypes.windll.user32
+    for hwnd in handles:
+        kind, title = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(260)
+        user32.GetClassNameW(hwnd, kind, 64)
+        user32.GetWindowTextW(hwnd, title, 260)
+        if kind.value == "#32770" and title.value.strip().lower() == exe.strip().lower():
+            user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            return True
+    return False
+
+
 def open_app(name: str) -> str:
     """Start a program by its name, e.g. 'calc.exe', 'notepad.exe' or 'Word'.
 
@@ -1034,7 +1316,10 @@ def open_app(name: str) -> str:
     while True:
         if cancel.requested():
             return "FAILED: stopped by the user"
-        if (search and _find_window(search) is not None) or _window_handles() - before:
+        fresh = _window_handles() - before
+        if _cannot_find(exe, fresh):
+            return f"ERROR[LAUNCH_FAILED]: Windows cannot find a program called {name!r}"
+        if fresh or (search and _find_window(search) is not None):
             invalidate()
             return f"launched {name}"
         if time.time() >= deadline:
@@ -1181,8 +1466,10 @@ def last_acted_title() -> str:
 def focus_window(name: str) -> bool:
     """Bring a window to the front by title substring. True when it is now in front."""
     w = _find_window(name)
-    if not w:
-        return False
+    return bool(w) and _focus(w)
+
+
+def _focus(w) -> bool:
     hwnd = w.NativeWindowHandle
     try:
         if ctypes.windll.user32.GetForegroundWindow() == hwnd:
@@ -1247,7 +1534,7 @@ def shortcut(combo: str, app: str = None, expect_change: bool = True) -> str:
     """Send a global hotkey, optionally after bringing `app` to the front.
 
     The quick voice path used to press ctrl+t on whatever window happened to
-    be in front, so "open new tab in chrome" opened a tab in CodeEditor.  Now
+    be in front, so "open new tab in chrome" opened a tab in WorkBuddy.  Now
     a named app is focused first, and the hotkey only counts as done when the
     screen actually changed (new title, new controls, or a new window in
     front).  Returns "ok" or an ERROR[...] string; on ERROR the caller lets
@@ -1277,6 +1564,105 @@ def shortcut(combo: str, app: str = None, expect_change: bool = True) -> str:
             return "ok"
     invalidate()
     return f"ERROR[NO_EFFECT]: {combo} did not change the screen"
+
+
+def _screens() -> list:
+    """The free area (left, top, right, bottom) of every screen, from left to right."""
+    from ctypes import wintypes
+
+    class Info(ctypes.Structure):
+        _fields_ = [("size", wintypes.DWORD), ("screen", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+
+    found, user32 = [], ctypes.windll.user32
+    kind = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ssize_t)
+
+    def add(monitor, _dc, _rect_, _data):
+        info = Info(size=ctypes.sizeof(Info))
+        if user32.GetMonitorInfoW(ctypes.c_void_p(monitor), ctypes.byref(info)):
+            found.append((info.work.left, info.work.top, info.work.right, info.work.bottom))
+        return True
+
+    user32.EnumDisplayMonitors(None, None, kind(add), 0)
+    return sorted(found)
+
+
+def _frame(hwnd) -> tuple:
+    """(what is seen of the window, its full size with the invisible borders)."""
+    from ctypes import wintypes
+    full, seen = wintypes.RECT(), wintypes.RECT()
+    ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(full))
+    if ctypes.windll.dwmapi.DwmGetWindowAttribute(ctypes.c_void_p(hwnd), 9, ctypes.byref(seen), ctypes.sizeof(seen)):
+        seen = full
+    return (seen.left, seen.top, seen.right, seen.bottom), (full.left, full.top, full.right, full.bottom)
+
+
+def arrange(win, action: str) -> str:
+    """Move or size exactly this window, without pressing keys, and check that it happened.
+    front | minimize | maximize | restore | snap_left | snap_right | center | other_screen"""
+    user32, hwnd = ctypes.windll.user32, win.NativeWindowHandle
+    invalidate(win)
+    if action == "minimize":
+        user32.ShowWindow(hwnd, 6)
+        ok = _soon(lambda: user32.IsIconic(hwnd))
+        return "minimize: done" if ok else "ERROR[NO_EFFECT]: minimize had no effect"
+    if action in ("maximize", "restore"):
+        user32.ShowWindow(hwnd, 3 if action == "maximize" else 9)
+        ok = _soon(lambda: user32.IsZoomed(hwnd) if action == "maximize" else not user32.IsIconic(hwnd))
+    elif action == "front":
+        ok = True
+    elif action in ("snap_left", "snap_right", "center", "other_screen"):
+        screens = _screens()
+        big = user32.IsZoomed(hwnd)
+        if user32.IsIconic(hwnd) or big and action != "other_screen":
+            user32.ShowWindow(hwnd, 9)
+            _soon(lambda: not user32.IsIconic(hwnd) and not user32.IsZoomed(hwnd))
+        seen, _full = _frame(hwnd)
+        at = max(range(len(screens)), key=lambda i: max(0, min(seen[2], screens[i][2]) - max(seen[0], screens[i][0]))
+                 * max(0, min(seen[3], screens[i][3]) - max(seen[1], screens[i][1])))
+        if action == "other_screen":
+            if len(screens) < 2:
+                return "ERROR[NO_SCREEN]: only one screen is connected"
+            if big:
+                user32.ShowWindow(hwnd, 9)
+                _soon(lambda: not user32.IsZoomed(hwnd))
+                seen, _full = _frame(hwnd)
+            at = (at + 1) % len(screens)
+        left, top, right, bottom = screens[at]
+        half = (left + right) // 2
+        if action == "snap_left":
+            want = (left, top, half, bottom)
+        elif action == "snap_right":
+            want = (half, top, right, bottom)
+        else:
+            w, h = min(seen[2] - seen[0], right - left), min(seen[3] - seen[1], bottom - top)
+            x, y = left + (right - left - w) // 2, top + (bottom - top - h) // 2
+            want = (x, y, x + w, y + h)
+        for _ in range(2):  # a second time when the new screen has another scale
+            seen, full = _frame(hwnd)
+            put = [w + f - s for w, f, s in zip(want, full, seen)]
+            user32.SetWindowPos(hwnd, None, put[0], put[1], put[2] - put[0], put[3] - put[1], 0x14)  # NOZORDER | NOACTIVATE
+            time.sleep(0.1)
+        seen, _full = _frame(hwnd)
+        ok = left - 12 <= seen[0] < right and abs(seen[1] - want[1]) <= 12 and (
+            abs(seen[2] - want[2]) <= 12 if action == "snap_right" else abs(seen[0] - want[0]) <= 12)
+        if big and action == "other_screen":
+            user32.ShowWindow(hwnd, 3)
+    else:
+        return f"ERROR[BAD_ACTION]: unknown window action {action!r}"
+    if not ok:
+        return f"ERROR[NO_EFFECT]: {action} had no effect"
+    if not (_focus(win) or take_front(win)):
+        return f"ERROR[NO_FOCUS]: {action} done, but Windows did not let it come to the front"
+    return f"{action}: done"
+
+
+def _soon(true, seconds: float = 1.0) -> bool:
+    end = time.time() + seconds
+    while not true():
+        if time.time() > end:
+            return False
+        time.sleep(0.03)
+    return True
 
 
 def window_action(action: str, window: str = None) -> str:
@@ -1373,6 +1759,8 @@ def window_action(action: str, window: str = None) -> str:
                 return "ERROR[NO_EFFECT]: minimize had no effect"
         except Exception as exc:
             return f"ERROR[NO_EFFECT]: {action} failed ({str(exc)[:60]})"
+    if w is not None and action in ("snap_left", "snap_right", "other_screen"):
+        return arrange(w, action)  # the keys moved whatever was in front
     combos = {
         "snap_left": ["win+left"],
         "snap_right": ["win+right"],
@@ -1804,7 +2192,7 @@ def spotify_play(query: str) -> str:
 
     # Prove playback AND prove it is the track we clicked. A "Pause" button
     # only proves *something* is playing: Spotify carries on with whatever
-    # was already on, and Jarvis announced "Playing River Song..." for a
+    # was already on, and Jarvis announced "Playing Nadiyon Paar..." for a
     # request for "About You". The now-playing bar must name the row we hit.
     end = time.time() + 5
     last_title = ""

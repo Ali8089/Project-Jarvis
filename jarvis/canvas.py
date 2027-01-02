@@ -1,7 +1,7 @@
 """Canvas (the university's course site), read only: what is due, grades, announcements.
 
 Written here rather than taken from a package, because whatever runs this holds the owner's access token.
-Needs CANVAS_URL (e.g. https://canvas.example.edu) and CANVAS_TOKEN in .env. Only GET requests are made.
+Needs CANVAS_URL (e.g. https://canvas.cityu.edu.hk) and CANVAS_TOKEN in .env. Only GET requests are made.
 """
 
 import html

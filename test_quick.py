@@ -50,7 +50,7 @@ def check(name, ok, detail=""):
 
 # (a) sentences that must go to the model, untouched
 for said in (
-    "open chrome window and search for internships in new zealand",
+    "open chrome window and search for internships in hong kong",
     "open a new chrome window and go to linkedin",
     "close the tab with youtube in it",
     "close this window after you save the document",

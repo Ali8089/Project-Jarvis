@@ -1,6 +1,6 @@
 """Two-way texting with the owner, through the WhatsApp desktop app on this laptop.
 
-The owner's second number ("Alex Example Second", config.WHATSAPP_SELF) texts the
+The owner's second number ("Sam Robin Taylor", config.WHATSAPP_SELF) texts the
 laptop's WhatsApp; each new message in that one chat is a request, run like a
 spoken one, and the answer goes back in the same chat. Nothing in any other chat
 is ever read as a request. Approvals are asked in the chat ("reply yes or no").
@@ -332,6 +332,9 @@ def handle(m: dict, history: list, on_event=None) -> str:
         elif talk["action"] == "later":
             _HELD.append(m)
         return send(talk["reply"])
+    skill = jmode.skill_asked(text)
+    if skill and len(skill[1].split()) < 2:
+        return send(jmode.set_skill(skill[0]))
     mode = voice._mode_request(voice._core(text.lower().strip(" ?.!,")))
     if mode in ("work", "fast"):
         jmode.set_session(mode)

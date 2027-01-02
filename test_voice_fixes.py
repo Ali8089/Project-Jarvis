@@ -125,7 +125,7 @@ for label, kw in (("junk", dict(text="thanks for watching")),
     got = heard_as(**kw)
     check(f"{label} speech does not cancel", got == (None, False), str(got))
 got = heard_as("open the other one", conf=0.9, active=True)
-check("the owner's real speech does cancel", got == (("new", "open the other one"), True), str(got))
+check("the owner's real speech does cancel", got[1] and got[0] in (("new", "open the other one"), ("more", "open the other one")), str(got))
 
 # ---------------------------------------------------------------- 2. a bystander's yes
 said = []
@@ -449,7 +449,7 @@ check("a same-title note is not overwritten and Notepad opens the new one",
 real_ask = brain.ask
 ran = []
 brain.ask = lambda *a, **k: ran.append(1) or "ran"
-tasks._ONE_AT_A_TIME.acquire()  # another task is running
+_held = [tasks._SLOTS.get() for _ in range(tasks.AT_ONCE)]  # every place is taken
 try:
     task_id = tasks.start("waits in line")
     time.sleep(0.1)
@@ -460,9 +460,9 @@ try:
         time.sleep(0.05)
     status = tasks.load(task_id)["status"]
     check("a queued task cancels at once and never runs",
-          status == "cancelled" and not ran and tasks._ONE_AT_A_TIME.locked(), f"{status} {ran}")
+          status == "cancelled" and not ran and tasks._SLOTS.empty(), f"{status} {ran}")
 finally:
-    tasks._ONE_AT_A_TIME.release()
+    [tasks._SLOTS.put(n) for n in _held]
     brain.ask = real_ask
 
 # ---------------------------------------------------------------- 13. server jobs

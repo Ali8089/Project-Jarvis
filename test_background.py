@@ -3,6 +3,7 @@
 The browser, the model and the speaker are stubbed; nothing real runs.
 python test_background.py
 """
+import collections
 import json
 import os
 import shutil
@@ -43,21 +44,23 @@ def wait(task_id):
 
 # ---------------------------------------------------------------- one tab per task
 calls = []  # (thread, tool, tab active when the call ran)
-tabs = []
-active = [None]
+tabs = []  # every tab made, in all the browsers
+browsers = collections.defaultdict(lambda: {"tabs": [], "active": None})  # one browser per running job's slot
 
 
 def fake_call(tool, args=None, timeout=None):
     args = args or {}
+    here = browsers[web._state("slot")]
     if tool == "agent_browser_tab_new":
         tabs.append(f"t{len(tabs) + 1}")
-        active[0] = tabs[-1]
+        here["tabs"].append(tabs[-1])
+        here["active"] = tabs[-1]
     elif tool == "agent_browser_tab_switch":
-        active[0] = args["tab"]
-    calls.append((threading.current_thread().name, tool, args.get("tab", active[0])))
+        here["active"] = args["tab"]
+    calls.append((threading.current_thread().name, tool, args.get("tab", here["active"])))
     time.sleep(0.01)  # room for the other task to cut in
     if tool == "agent_browser_tab_list":
-        return json.dumps({"data": {"tabs": [{"tabId": t, "active": t == active[0]} for t in tabs]}})
+        return json.dumps({"data": {"tabs": [{"tabId": t, "active": t == here["active"]} for t in here["tabs"]]}})
     return ""
 
 
@@ -97,9 +100,10 @@ check("each task opened one tab of its own",
       len(own) == 2 and len(set(own.values())) == 2 and len(tabs) == 2, f"{own} {tabs}")
 steps = [(t, tab) for t, tool, tab in calls if tool in ("agent_browser_press", "agent_browser_read")]
 check("every step ran on the task's own tab", len(steps) == 14 and all(own.get(t) == tab for t, tab in steps), str(steps))
-check("background tasks run one at a time (the second waits in the queue)", running["most"] == 1, str(running))
-pairs = [(calls[i - 1], c) for i, c in enumerate(calls) if c[1] in ("agent_browser_press", "agent_browser_read")]
-check("each step is preceded by its own thread's switch or new tab (no interleaving)",
+check("background tasks run side by side (each has its own browser)", running["most"] == 2, str(running))
+pairs = [(mine[i - 1], c) for thread in {c[0] for c in calls} for mine in [[x for x in calls if x[0] == thread]]
+         for i, c in enumerate(mine) if c[1] in ("agent_browser_press", "agent_browser_read")]
+check("each step is preceded by its own thread's switch or new tab",
       all(before[0] == step[0] and before[1] in ("agent_browser_tab_switch", "agent_browser_tab_list")
           for before, step in pairs), str(calls))
 closed = sorted((t, tab) for t, tool, tab in calls if tool == "agent_browser_tab_close")

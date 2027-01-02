@@ -12,7 +12,8 @@
 @font-face{font-family:'Jarvis';font-weight:600 700;font-display:swap;src:url(/font-bold.ttf) format('truetype'),local('Bahnschrift')}
 *{box-sizing:border-box}
 html,body{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;touch-action:pan-y;background:#000;color:#fff;font-family:'Jarvis',Bahnschrift,system-ui,sans-serif;letter-spacing:.02em}
-button,input{font:inherit}
+button,input,select{font:inherit}
+select{min-height:40px;padding:0 10px;border-radius:4px;border:1px solid #4a4a4a;background:#000;color:#fff;font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase}
 button{cursor:pointer;min-height:40px;padding:0 16px;border-radius:4px;border:1px solid #4a4a4a;background:#000;color:#fff;font-size:13px;font-weight:700;letter-spacing:.14em;text-transform:uppercase;transition:border-color .15s,box-shadow .15s}
 button:hover{border-color:#fff;box-shadow:0 0 12px rgba(255,255,255,.22)}
 button.solid{background:#fff;color:#000;border-color:#fff}
@@ -55,6 +56,15 @@ ul li:last-child.now{color:#fff}
 .tabs button[aria-pressed=true]{background:#fff;color:#000}
 .setting{display:flex;justify-content:space-between;align-items:center;gap:12px;border-top:1px solid #222;padding-top:12px}
 nav{display:none}
+header .row{justify-content:flex-end}
+#view{position:fixed;inset:0;z-index:5;background:#000;display:flex;flex-direction:column}
+#view .bar{display:flex;gap:8px;padding:8px;align-items:center}
+#view .bar button{padding:0 12px}
+#viewnote{flex:1;min-width:0;font-size:14px;color:#bbb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#pane{flex:1;min-height:0;overflow:auto;touch-action:pan-x pan-y;display:flex}
+#pane img{margin:auto;max-width:100%;max-height:100%;display:block}
+#pane.big img{max-width:none;max-height:none;margin:0;height:100%}
+#viewform{padding:8px;max-width:none}
 .conn{display:flex;align-items:center;gap:10px;border-top:1px solid #222;padding-top:12px}
 .conn .pip{flex:none;width:9px;height:9px;border-radius:5px;border:1px solid #777}
 .conn.on .pip{background:#fff;border-color:#fff}
@@ -81,7 +91,7 @@ nav{display:none}
 <body>
 <div id="app" data-view="home">
   <main>
-    <header><div class="muted"><span class="dot" id="dot"></span><span id="link">Connecting</span></div><button id="speed">Fast mode</button></header>
+    <header><div class="muted"><span class="dot" id="dot"></span><span id="link">Connecting</span></div><div class="row"><button id="look" hidden>Screen</button><button id="where" hidden>This laptop</button><select id="skill" aria-label="Skill"></select><button id="speed">Fast mode</button></div></header>
     <div class="centre">
       <svg id="ring" viewBox="0 0 260 200" role="img" aria-label="Jarvis">
         <g fill="none" stroke="currentColor" stroke-width="2"><path d="M41.1 86A90 90 0 0 1 218.9 86"/><path d="M218.9 114A90 90 0 0 1 41.1 114"/><circle class="spin" cx="130" cy="100" r="98" stroke-dasharray="90 530"/></g>
@@ -90,12 +100,13 @@ nav{display:none}
       <p id="status" aria-live="polite">Connecting</p>
       <div class="row" id="actions"></div>
     </div>
-    <div class="ask"><div class="mics"><button id="talk" type="button" hidden>Tap to talk</button><button id="free" type="button" hidden>Conversation</button></div>
+    <div class="ask"><div class="mics"><button id="talk" type="button" hidden>Tap to talk</button><button id="free" type="button" hidden>Conversation</button><button id="tolaptop" type="button" hidden>Voice is on the laptop: switch to it</button></div>
     <form id="form"><input id="task" aria-label="Task for Jarvis" placeholder="Give Jarvis a task" autocomplete="off"><button class="solid" type="submit">Send</button></form></div>
   </main>
   <aside>
     <div class="panel">
       <div class="tabs" id="pages"></div>
+      <div id="changes" class="laptop" style="display:flex;flex-direction:column;gap:12px"></div>
       <section id="page-tasks" style="display:flex;flex-direction:column;gap:12px">
         <div class="tabs" id="tabs"></div>
         <div id="list" class="row" style="flex-direction:column;flex-wrap:nowrap;gap:12px"></div>
@@ -110,12 +121,19 @@ nav{display:none}
         <div class="setting" id="speaksetting" hidden><div>Spoken replies<div class="muted">On this phone</div></div><button id="speak">On</button></div>
         <div class="setting laptop"><div>Phone<div class="muted" id="phonestate">Use Jarvis from your phone</div></div><button id="phone">Off</button></div>
         <div id="pair" class="card laptop" hidden><div class="muted">Scan with your phone, with Tailscale on. Anyone with this code can control Jarvis from your Tailscale network.</div><div id="qr"></div><div id="link2"></div></div>
+        <div class="setting" id="cloudsetting"><div>Cloud<div class="muted" id="cloudstate">Not set up</div></div></div>
+        <div class="setting laptop" id="lastchange" hidden><div>Jarvis's last change to itself<div class="muted" id="lasttitle"></div></div><button id="undo">Take back</button></div>
         <div class="setting laptop"><div>Jarvis<div class="muted">Closing this window leaves it running</div></div><button id="quit">Quit Jarvis</button></div>
       </section>
     </div>
   </aside>
   <nav><button data-go="home" aria-pressed="true">Home</button><button data-go="tasks" aria-pressed="false">Tasks</button><button data-go="connections" aria-pressed="false">Connections</button><button data-go="settings" aria-pressed="false">Settings</button></nav>
 </div>
+<section id="view" hidden>
+  <div class="bar"><button id="viewclose">Close</button><div id="viewnote"></div><button id="viewnext" hidden>Next screen</button><button id="viewstop" hidden>Stop</button></div>
+  <div id="pane"><img id="picture" alt="Your laptop's screen"></div>
+  <form id="viewform"><input id="viewtask" aria-label="Task for Jarvis" placeholder="Tell Jarvis what to do" autocomplete="off"><button id="viewtalk" type="button">Talk</button><button class="solid" type="submit">Send</button></form>
+</section>
 <script>
 // the key arrives in the address (the laptop's window, or the pairing code) and is kept for the installed app
 const fromLink = new URLSearchParams(location.hash.slice(1)).get('k');
@@ -124,7 +142,7 @@ const key = fromLink || localStorage.getItem('k') || '';
 const away = !['127.0.0.1', 'localhost'].includes(location.hostname);  // opened on the phone
 if (away) history.replaceState(null, '', location.pathname);
 const $ = id => document.getElementById(id);
-let state = null, filter = 'All', seen = '', quitted = false;
+let state = null, filter = 'All', seen = '', quitted = false, watchedFor = 0;
 const hidden = new Set();
 
 async function call(path, data) {
@@ -140,10 +158,16 @@ function el(tag, props, ...kids) {
   e.append(...kids.filter(Boolean));
   return e;
 }
+// the laptop's Jarvis and the cloud's: both lists are shown, and a new task goes to the chosen one
+const PLACE = {laptop: 'Laptop', cloud: 'Cloud'};
+let target = localStorage.getItem('target') || '';
+const there = () => !!(state && state.other && target === state.other);
+const act = (path, t, data) => post(path, {...data, ...(t.there ? {there: true} : {})});
 const button = (label, onclick, cls) => el('button', {textContent: label, onclick, className: cls || '', type: 'button'});
 const active = t => ['queued', 'running', 'approval'].includes(t.state);
-const approve = t => [button('Approve', () => post('/api/answer', {id: t.id, yes: true}), 'solid'),
-                      button('Refuse', () => post('/api/answer', {id: t.id, yes: false}))];
+const approve = t => [button('Approve', () => act('/api/answer', t, {id: t.id, yes: true}), 'solid'),
+                      button('Refuse', () => act('/api/answer', t, {id: t.id, yes: false}))];
+const move = (t, data) => state.other && button('Move to ' + PLACE[t.there ? state.here : state.other], () => act('/api/move', t, data));
 async function save(id, n, name) {  // on the phone: fetch the file from the laptop and save it here
   const r = await fetch(`/api/file?id=${id}&n=${n}`, {headers: {'X-Jarvis': key}});
   if (!r.ok) return alert('That file is no longer there.');
@@ -157,15 +181,17 @@ async function save(id, n, name) {  // on the phone: fetch the file from the lap
   a.click();
   URL.revokeObjectURL(a.href);
 }
-const files = t => t.files.map((name, n) => button((away ? 'Save ' : 'Open ') + name,
+const files = t => (t.there ? [] : t.files).map((name, n) => button((away ? 'Save ' : 'Open ') + name,
   () => away ? save(t.id, n, name) : post('/api/open', {id: t.id, n})));
 const LABEL = {queued: 'Waiting its turn', running: 'Working', approval: 'Waiting for your approval',
-               done: 'Done', stopped: 'Stopped', error: 'Failed'};
+               paused: 'Interrupted', done: 'Done', stopped: 'Stopped', error: 'Failed'};
+
+const MODES = {fast: 'Fast', work: 'Work', computer: 'Computer'};
 
 function card(t) {
   const c = el('div', {className: 'card' + (t.state === 'running' || t.state === 'approval' ? ' live' : '')},
     el('div', {className: 'top'}, el('div', {className: 'name', textContent: t.text}),
-       el('span', {className: 'tag', textContent: t.mode === 'work' ? 'Work' : 'Fast'})),
+       el('span', {className: 'tag', textContent: state.other ? PLACE[t.there ? state.other : state.here] : MODES[t.mode] || 'Fast'})),
     el('div', {className: 'muted', textContent: LABEL[t.state] + (t.count ? ' · ' + t.count + ' steps' : '')}));
   if (t.question) c.append(el('div', {className: 'text', textContent: t.question}), el('div', {className: 'row'}, ...approve(t)));
   if (t.steps.length && !hidden.has(t.id) && active(t))
@@ -175,14 +201,41 @@ function card(t) {
   if (active(t)) {
     if (t.steps.length) row.append(button(hidden.has(t.id) ? 'Show steps' : 'Hide steps',
       () => { hidden.has(t.id) ? hidden.delete(t.id) : hidden.add(t.id); seen = ''; render(); }));
-    row.append(button(t.state === 'queued' ? 'Remove' : 'Stop', () => post('/api/stop', {id: t.id})));
-  } else {
+    row.append(button(t.state === 'queued' ? 'Remove' : 'Stop', () => act('/api/stop', t, {id: t.id})));
+    if (state.other && !t.text.startsWith('Goal: ')) row.append(move(t, {id: t.id}));
+  } else if (t.state === 'paused') {
+    row.append(button('Continue', () => act('/api/resume', t, {id: t.id})), button('Remove', () => act('/api/stop', t, {id: t.id})));
+    if (state.other) row.append(move(t, {id: t.id}));
+  } else if (!t.there) {
     row.append(button('Run again', () => post('/api/task', {text: t.text})));
     if (t.rated) row.append(el('span', {className: 'muted', textContent: t.rated === 'up' ? 'Rated good' : 'Rated bad'}));
     else row.append(button('\ud83d\udc4d', () => post('/api/feedback', {id: t.id, good: true})),
                     button('\ud83d\udc4e', () => post('/api/feedback', {id: t.id, good: false,
                       comment: prompt('What should Jarvis do differently? (optional)') || ''})));
   }
+  c.append(row);
+  return c;
+}
+
+function goalCard(g) {
+  const done = g.steps.filter(s => s.state === 'done').length, MARK = {done: '\u2713', blocked: '!'};
+  const c = el('div', {className: 'card' + (g.status === 'waiting' ? ' live' : '')},
+    el('div', {className: 'top'}, el('div', {className: 'name', textContent: g.goal}),
+       el('span', {className: 'tag', textContent: state.other ? PLACE[g.there ? state.other : state.here] : 'Goal'})),
+    el('div', {className: 'muted', textContent: `${done} of ${g.steps.length} steps` + (g.deadline ? ' \u00b7 by ' + g.deadline.slice(0, 10) : '')
+      + ' \u00b7 ' + (g.job ? 'working on it' : {active: 'next ' + g.next_at, waiting: 'waiting for you', paused: 'paused'}[g.status])}));
+  if (g.question) c.append(el('div', {className: 'text', textContent: g.question}));
+  c.append(el('ul', null, ...g.steps.map(s => el('li', {className: s.state === 'done' ? '' : 'now',
+    textContent: `${MARK[s.state] || '\u25cb'} ${s.text}` + (s.note ? ' \u2013 ' + s.note : '') + (s.due && s.state !== 'done' ? ` (${s.due})` : '')}))));
+  const go = (label, action, more) => button(label, () => act('/api/goal', g, {id: g.id, action, ...more}));
+  const row = el('div', {className: 'row'});
+  if (g.status === 'waiting') row.append(button('Answer', () => {
+    const text = prompt(g.question || 'What should Jarvis know?');
+    if (text) act('/api/goal', g, {id: g.id, action: 'answer', text});
+  }, 'solid'));
+  row.append(g.status === 'active' ? go('Pause', 'pause') : go('Continue', 'resume'),
+             button('Drop', () => confirm('Drop this goal?') && act('/api/goal', g, {id: g.id, action: 'drop'})));
+  if (state.other) row.append(move(g, {goal: g.id}));
   c.append(row);
   return c;
 }
@@ -195,13 +248,60 @@ const tidy = s => String(s || '').replace(/[A-Za-z]:\\(?:[^\\\n`*"<>|]+\\)*([^\\
 const mine = new Set(), asked = new Set(), player = new Audio();
 let recorder = null, speaking = localStorage.getItem('speak') !== 'off';
 let note = '', noteTimer = 0;  // shown instead of the task's status while talking
+
+// the laptop's screen, live: each picture is asked for with the mark of the last one, and comes when it has changed
+let viewing = 0, screenNumber = 0;
+async function watch() {
+  const me = ++viewing;
+  $('view').hidden = false;
+  let have = '', lock = null;
+  try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  const wide = Math.min(1600, Math.max(960, Math.round(Math.max(innerWidth, innerHeight) * devicePixelRatio)));
+  while (viewing === me) {
+    try {
+      const r = await fetch(`/api/screen?n=${screenNumber}&w=${wide}&have=${have}`, {headers: {'X-Jarvis': key}});
+      if (viewing !== me) break;
+      if (r.status === 200) {
+        have = r.headers.get('X-Mark');
+        $('viewnext').hidden = !(Number(r.headers.get('X-Screens')) > 1);
+        const old = $('picture').src;
+        $('picture').src = URL.createObjectURL(await r.blob());
+        if (old) setTimeout(() => URL.revokeObjectURL(old), 500);
+        $('pane').dataset.problem = '';
+      } else if (r.status === 423) {
+        $('pane').dataset.problem = 'Your laptop is locked. Jarvis cannot use the screen until you sign in there.';
+        await new Promise(ok => setTimeout(ok, 1500));
+      } else if (r.status !== 204) throw new Error(r.status);
+    } catch (e) {
+      $('pane').dataset.problem = "Can't see your laptop right now. Trying again\u2026";
+      await new Promise(ok => setTimeout(ok, 1500));
+    }
+    viewNote();
+  }
+  if (lock) lock.release();
+}
+function viewNote() {  // what Jarvis is doing, above the picture
+  const t = state && (state.tasks.find(t => t.state === 'approval') || state.tasks.find(t => t.state === 'running'));
+  const last = state && state.tasks[state.tasks.length - 1];
+  $('viewnote').textContent = $('pane').dataset.problem || note || (t ? t.question || t.steps[t.steps.length - 1] || 'Thinking' : last ? last.short || tidy(last.answer) : '');
+  $('viewstop').hidden = !t;
+  $('viewstop').textContent = t && t.state === 'approval' ? 'Answer' : 'Stop';
+  $('viewstop').onclick = () => t.state === 'approval' ? closeView() : post('/api/stop', {id: t.id});
+}
+function closeView() { viewing++; $('view').hidden = true; }
 function say(text, ms) {
   clearTimeout(noteTimer);
   note = text;
   $('status').textContent = text;
   if (ms) noteTimer = setTimeout(() => { note = ''; seen = ''; }, ms);
 }
-const send = text => call('/api/task', {text}).then(r => { mine.add(r.id); return refresh(); }, offline);
+const send = text => {
+  if (there()) {
+    if (target === 'laptop' && !state.other_on) say('Your laptop is off. It will do this when it is back on.', 5000);
+    return call('/api/task', {text, there: true}).then(refresh, () => say('The cloud cannot be reached right now. Nothing was sent.', 6000));
+  }
+  return call('/api/task', {text}).then(r => { mine.add(r.id); return refresh(); }, offline);
+};
 
 let replying = false;  // Jarvis's words are on their way from the laptop (while they play, player.paused is false)
 
@@ -221,7 +321,7 @@ async function speak(text) {
 function announce() {  // say the answers, and the questions, of what was asked from this phone
   for (const t of state.tasks.filter(t => mine.has(t.id))) {
     if (t.question && !asked.has(t.question)) { asked.add(t.question); speak(t.question); }
-    if (!active(t)) { mine.delete(t.id); speak(t.short || t.answer); }
+    if (!active(t) && !t.saying) { mine.delete(t.id); speak(t.short || t.answer); }
   }
 }
 
@@ -321,7 +421,7 @@ async function converse() {
     else quiet++;
     show(voiced && quiet < 4 ? 'hearing you' : 'listening');
     const age = Date.now() - take.began;
-    if (voiced && (quiet >= 12 || age > 25000)) finish();  // 1.2 s of quiet ends a turn
+    if (voiced && (quiet >= 8 || age > 25000)) finish();   // 0.8 s of quiet ends a turn
     else if (!voiced && age > 8000) drop();                // nothing said: start a fresh recording
   }, 100);
 }
@@ -342,6 +442,7 @@ async function talk() {
     stream.getTracks().forEach(t => t.stop());
     recorder = null;
     $('talk').textContent = 'Tap to talk';
+    $('viewtalk').textContent = 'Talk';
     $('talk').classList.remove('on');
     say('Listening to what you said\u2026');
     try {
@@ -353,6 +454,7 @@ async function talk() {
   };
   recorder.start();
   $('talk').textContent = 'Tap when done';
+  $('viewtalk').textContent = 'Done';
   $('talk').classList.add('on');
   say('Listening\u2026');
 }
@@ -361,20 +463,35 @@ function render() {
   const sig = JSON.stringify(state) + filter;
   if (sig === seen) return;
   seen = sig;
-  const all = state.tasks, last = all[all.length - 1];
+  const far = l => (state[l] || []).map(x => ({...x, there: true}));
+  const here = state.tasks, all = [...far('other_tasks'), ...here].sort((a, b) => (a.started || 9e9) - (b.started || 9e9));
+  const last = here[here.length - 1];
   const now = all.find(t => t.state === 'approval') || all.find(t => t.state === 'running');
   $('dot').style.background = '#fff';
-  $('link').textContent = !state.ready ? 'Starting up: the first reply takes longer' : away ? 'Connected to your laptop' : 'Running on this laptop';
-  $('speed').textContent = state.mode === 'work' ? 'Work mode' : 'Fast mode';
+  $('link').textContent = !state.ready ? 'Starting up: the first reply takes longer' : state.here === 'cloud' ? 'Connected to the cloud' : away ? 'Connected to your laptop' : 'Running on this laptop';
+  $('where').hidden = !state.other;
+  $('where').textContent = there() ? PLACE[state.other] : PLACE[state.here];
+  $('cloudstate').textContent = !state.other ? 'Not set up' : state.other_on ? 'Connected to ' + (state.other === 'cloud' ? 'the cloud' : 'your laptop')
+    : state.other === 'cloud' ? 'Cannot be reached right now' : 'Your laptop is off. What you ask of it waits.';
+  $('speed').textContent = (MODES[state.mode] || 'Fast') + ' mode';
+  if (!$('skill').options.length) $('skill').replaceChildren(...['', ...(state.skills || [])].map(s => el('option', {value: s, textContent: s || 'No skill'})));
+  if (document.activeElement !== $('skill')) $('skill').value = state.skill || '';
+  if (!recorder) $('viewtalk').textContent = talking ? 'End' : 'Talk';
+  $('look').hidden = !away || state.here !== 'laptop';
+  if (!away && state.watched) $('link').textContent = 'Your phone is watching this screen';
+  // computer mode, asked for from this phone: its screen comes up by itself, once for each task
+  const onScreen = away && state.here === 'laptop' && state.tasks.find(t => t.state === 'running' && t.mode === 'computer' && mine.has(t.id));
+  if (onScreen && onScreen.id !== watchedFor) { watchedFor = onScreen.id; if ($('view').hidden) watch(); }
+  if (!$('view').hidden) viewNote();
   $('voice').textContent = state.voice ? 'On' : 'Off';
   $('chat').textContent = state.chat ? 'On' : 'Off';
   $('ring').setAttribute('class', now && now.state === 'running' ? 'working' : '');
   const secs = now && now.started ? Math.round(Date.now() / 1000 - now.started) : 0;
-  if (!note) $('status').textContent = now ? (now.question || (now.steps[now.steps.length - 1] || 'Thinking') + (secs > 3 ? ` · ${secs}s` : ''))
+  if (!note) $('status').textContent = state.dictating && !now ? `Dictating into ${state.dictating}. Say "stop dictation" when you are done.` : now ? (now.question || (now.steps[now.steps.length - 1] || 'Thinking') + (secs > 3 ? ` · ${secs}s` : ''))
     : last && last.answer ? last.short || tidy(last.answer) : 'What should I do?';
   $('actions').replaceChildren(...(!now ? (last ? files(last) : [])
     : now.state === 'approval' ? approve(now) : [button('Stop', () => post('/api/stop', {id: now.id}))]));
-  $('tabs').replaceChildren(...['All', 'Active', 'Done'].map(n => {
+  $('tabs').replaceChildren(...['All', 'Active', 'Done', 'Goals'].map(n => {
     const b = button(n, () => { filter = n; render(); });
     b.setAttribute('aria-pressed', filter === n);
     return b;
@@ -386,13 +503,14 @@ function render() {
     el('span', {className: 'pip'}),
     el('div', {className: 'where'}, el('div', {textContent: c.name}), el('div', {className: 'muted', textContent: c.detail})),
     el('span', {className: 'state', textContent: WORD[c.state]}))));
-  const shown = all.filter(t => filter === 'All' || (filter === 'Active') === active(t)).reverse();
+  const plans = filter === 'Goals' ? [...state.goals, ...far('other_goals')].map(goalCard) : [];
+  const shown = filter === 'Goals' ? [] : all.filter(t => filter === 'All' || (filter === 'Active') === (active(t) || t.state === 'paused')).reverse();
   const workers = (state.workers || []).filter(() => filter === 'All').map(w => el('details', {className: 'card'},
     el('summary', {textContent: 'Worker: ' + w.task.slice(0, 80) + (w.failure ? ' (stopped)' : w.result ? ' (done)' : ' (working)')}),
     el('div', {className: 'muted', textContent: w.started + ' \u00b7 ' + w.tools.join(', ')}),
     el('ul', null, ...w.steps.slice(-12).map(s => el('li', {textContent: s.slice(0, 160)}))),
     el('div', {className: 'text', textContent: w.failure ? 'Stopped: ' + w.failure : w.result})));
-  $('list').replaceChildren(...(shown.length ? shown.map(card) : [el('div', {className: 'muted', textContent: 'No tasks here yet.'})]), ...workers);
+  $('list').replaceChildren(...plans, ...(shown.length ? shown.map(card) : plans.length ? [] : [el('div', {className: 'muted', textContent: filter === 'Goals' ? 'No goals yet. Tell Jarvis something you want to reach, and by when.' : 'No tasks here yet.'})]), ...workers);
 }
 
 function offline() {
@@ -405,9 +523,31 @@ function offline() {
   $('actions').replaceChildren();
 }
 
+let suited = false;
+function suit() {  // on the phone, once: the cloud has no voice, and the Android app learns where the cloud is
+  if (suited) return;
+  suited = true;
+  if (state.here === 'cloud') {
+    endConversation();
+    $('talk').hidden = $('free').hidden = $('speaksetting').hidden = true;
+    speaking = false;
+    $('tolaptop').hidden = false;
+    $('tolaptop').onclick = () => window.JarvisApp && JarvisApp.laptop ? JarvisApp.laptop()
+      : say('This is the cloud, which has no voice. With Jarvis on at the laptop, close this app fully and open it again.', 9000);
+    for (const id of ['voice', 'chat']) $(id).closest('.setting').hidden = true;
+  } else if (window.JarvisApp && JarvisApp.cloud) call('/api/cloud').then(r => r.link && JarvisApp.cloud(r.link), () => {});
+}
+
+let synced = '';
+function syncPhone() {  // the Android app sets alarms for reminders: tell it when something has finished
+  if (!window.JarvisApp || !JarvisApp.sync) return;
+  const over = state.tasks.filter(t => ['done', 'stopped', 'error'].includes(t.state)).map(t => t.id).join();
+  if (over !== synced) { synced = over; JarvisApp.sync(); }
+}
+
 async function refresh() {
   if (quitted) return;
-  try { state = await call('/api/state'); render(); announce(); }
+  try { state = await call('/api/state'); if (away) suit(); render(); announce(); syncPhone(); }
   catch (e) {
     offline();
     if (e.message === '403') $('status').textContent = 'This device is not paired. On the laptop, open Settings, turn Phone on and scan the code.';
@@ -427,6 +567,41 @@ async function phoneInfo() {  // laptop only: is phone access on, and the code t
       // the picture is drawn by our own server from our own link
       $('qr').replaceChildren(...(p.qr ? [new DOMParser().parseFromString(p.qr, 'image/svg+xml').documentElement] : []));
     }
+  } catch (e) {}
+}
+
+let shown = '';
+async function changes() {  // what Jarvis wants to change about itself; approved here or not at all
+  if (away) return;
+  try {
+    const got = await call('/api/changes');
+    $('lastchange').hidden = !got.last.id;
+    $('lasttitle').textContent = got.last.title || '';
+    $('undo').onclick = () => confirm('Take back: ' + got.last.title + '?') && post('/api/undo', {id: got.last.id}).then(changes);
+    const now = JSON.stringify([got.waiting.map(c => c.id), got.core]);
+    if (now === shown) return;  // leave an open card as the owner is reading it
+    shown = now;
+    const line = (tag, text) => { const e = document.createElement(tag); e.textContent = text; e.style.margin = '0'; return e; };
+    const card = (...parts) => { const d = document.createElement('div'); d.className = 'card live'; d.append(...parts); return d; };
+    const cards = got.waiting.map(c => {
+      const code = document.createElement('details');
+      const pre = line('pre', c.diff || c.code);
+      pre.style.cssText = 'white-space:pre-wrap;font-size:12px;max-height:320px;overflow:auto';
+      code.append(line('summary', 'Show the code'), pre);
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.append(button('Approve', () => post('/api/changes', {id: c.id, yes: true}).then(changes)),
+                 button('Reject', () => post('/api/changes', {id: c.id, yes: false}).then(changes)));
+      return card(line('strong', 'Jarvis wants to make a change: ' + c.title), line('p', 'Why: ' + c.why),
+        line('p', 'What the code does: ' + c.does), line('p', 'Second opinion: ' + c.checked),
+        ...(c.example ? [line('p', 'Tried: ' + c.example)] : []),
+        ...(c.read_outside ? [line('p', 'Careful: Jarvis had just read a file or web page when it proposed this.')] : []),
+        code, row);
+    });
+    if (got.core.length) cards.unshift(card(line('strong', "Jarvis's locked files have changed"),
+      line('p', got.core.join(', ')), line('p', 'If you or your developer did not change them, do not use Jarvis.'),
+      button('These were my changes', () => post('/api/seal', {}).then(changes))));
+    $('changes').replaceChildren(...cards);
   } catch (e) {}
 }
 
@@ -451,7 +626,25 @@ $('form').onsubmit = e => {
   $('task').value = '';
   send(text);
 };
-$('speed').onclick = () => state && post('/api/settings', {mode: state.mode === 'work' ? 'fast' : 'work'});
+$('look').onclick = watch;
+$('viewclose').onclick = closeView;
+$('viewnext').onclick = () => { screenNumber++; watch(); };
+$('viewtalk').onclick = () => (talking || state && state.dictating) && !recorder ? converse() : talk();  // dictating: it goes on listening
+$('skill').onchange = () => { post('/api/settings', {skill: $('skill').value}); $('skill').blur(); };
+$('pane').onclick = () => $('pane').classList.toggle('big');  // a tap makes it bigger, to read and to move around in
+$('viewform').onsubmit = e => {
+  e.preventDefault();
+  const text = $('viewtask').value.trim();
+  $('viewtask').value = '';
+  if (text) send(text);
+};
+$('where').onclick = () => {
+  target = there() ? state.here : state.other;
+  localStorage.setItem('target', target);
+  seen = '';
+  render();
+};
+$('speed').onclick = () => state && post('/api/settings', {mode: {fast: 'work', work: 'computer'}[state.mode] || 'fast'});
 $('voice').onclick = () => state && post('/api/settings', {voice: !state.voice});
 $('chat').onclick = () => state && post('/api/settings', {chat: !state.chat});
 $('quit').onclick = () => call('/api/quit', {}).then(() => { quitted = true; offline(); }, offline);
@@ -476,6 +669,8 @@ if (window.matchMedia('(max-width:800px)').matches) show('home');
   setTimeout(tick, state && state.tasks.some(active) ? 300 : 1000);
 })();
 setInterval(phoneInfo, 5000);
+changes();
+setInterval(changes, 5000);
 </script>
 </body>
 </html>

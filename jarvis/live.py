@@ -109,9 +109,9 @@ class AssemblyStream:
                     self._ws.send(json.dumps({"type": "ForceEndpoint"}))
                     continue
                 held += item
-                if len(held) >= CHUNK:
-                    self._ws.send_binary(held)
-                    held = b""
+                while len(held) >= CHUNK:  # the start of a sentence comes in one piece, longer than one message may be
+                    self._ws.send_binary(held[:8 * CHUNK])
+                    held = held[8 * CHUNK:]
             except Exception:
                 self._alive = False
                 return

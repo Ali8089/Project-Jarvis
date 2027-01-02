@@ -129,6 +129,17 @@ away = {"Host": "laptop.tail1234.ts.net"}
 check("phone off: the .ts.net name is refused", call("/api/state", headers=away)[0] == 403)
 engine.phone = True
 check("phone on: a paired phone gets the state", call("/api/state", headers=away)[0] == 200)
+from datetime import datetime, timedelta
+from jarvis import reminders
+soon = (datetime.now() + timedelta(hours=2)).strftime("%Y-%m-%d %H:%M")
+reminders.add("phone check", soon, where="phone")
+reminders.add("for the laptop", soon)
+reminders.add("a scheduled job", soon, run=True)
+sent = call("/api/reminders", headers=away)[1]
+check("a paired phone gets the reminders meant for it, not the laptop's or its jobs",
+      [r["text"] for r in sent] == ["phone check"]
+      and sent[0]["at"] == int(datetime.strptime(soon, "%Y-%m-%d %H:%M").timestamp() * 1000), sent)
+check("an unpaired one gets no reminders", call("/api/reminders", key="nope", headers=away)[0] == 403)
 check("an unpaired one does not", call("/api/state", key="nope", headers=away)[0] == 403)
 check("a phone can give a task", call("/api/task", {"text": "from the phone"}, headers=away)[0] == 200)
 for path in ("/api/quit", "/api/open", "/open"):

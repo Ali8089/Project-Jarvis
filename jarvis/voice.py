@@ -18,6 +18,7 @@ Run it:
 """
 
 import io
+import itertools
 import json
 import queue
 import re
@@ -29,7 +30,7 @@ from collections import deque
 
 import numpy as np
 
-from . import brain, cancel, config, memory, tasks, voice_id, wa_chat
+from . import brain, cancel, config, memory, router, tasks, voice_id, wa_chat
 from . import mode as jmode
 
 # ---------------------------------------------------------------- settings
@@ -426,6 +427,17 @@ def say(text: str, monitor=None, barge_in: bool = True):
     return None
 
 
+ECHO_TAIL_S = 0.3  # after Jarvis stops speaking, the room is still sounding
+
+
+def _echo_word(heard: str, began: float) -> bool:
+    """One word of Jarvis's last sentence, heard the moment it ended (a real answer is a word of its own, or yes/no)."""
+    words = re.findall(r"[a-z0-9']+", (heard or "").lower())
+    if len(words) != 1 or not _SAID or time.time() - _LAST_SPOKE_TS - (time.perf_counter() - began) > 0.8:
+        return False
+    return words[0] not in ("yes", "no", "okay", "ok", "stop", "sure") and words[0] in re.findall(r"[a-z0-9']+", _SAID[-1][1].lower())[-3:]
+
+
 def _is_echo(heard: str) -> bool:
     """True when the transcript is only Jarvis's own recent words."""
     words = re.findall(r"[a-z0-9']+", (heard or "").lower())
@@ -481,11 +493,11 @@ def _is_junk(text: str) -> bool:
 # Fillers people say while thinking. They add nothing and, worse, they push the
 # real command further from the start of the sentence, which is where the quick
 # commands and the tool router look for it.
-_FILLERS = re.compile(
-    r"\b(um+|uh+|erm+|hmm+|ah+|er+|like|basically|actually|literally|so yeah|"
-    r"i mean|you know|sort of|kind of|okay so|ok so|hey so|well)\b",
-    re.I,
-)
+_FILLERS = re.compile(r"\b(um+|uh+|erm+|hmm+|ah+|er+|so yeah|okay so|ok so|hey so)\b", re.I)
+# These carry meaning in a sentence ("videos like this one", "tell Sara I like it", "what kind of phone"), so they go
+# only between commas or as a lead-in.
+_SOFT = r"(?:like|basically|actually|literally|i mean|you know|sort of|kind of|well)"
+_SOFT_FILLERS = re.compile(rf",\s*{_SOFT}\s*(?=,)|^\W*(?:(?:so like|basically|actually|literally|i mean|{_SOFT},)[\s,]+)+", re.I)
 
 # Speech-to-text spells these as two words or a near-miss far more often than
 # it gets them right. Fixing them here costs nothing and stops the model from
@@ -493,7 +505,7 @@ _FILLERS = re.compile(
 _MISHEARD = {
     "note pad": "notepad", "note pair": "notepad", "note pen": "notepad",
     "note pat": "notepad", "no pad": "notepad", "not pad": "notepad",
-    "calc": "calculator", "cal": "calculator", "calculate": "calculator",
+    "calc": "calculator", "cal": "calculator",
     "spot ify": "spotify", "spotty": "spotify", "spot if i": "spotify",
     # NOTE: never map "you to" / "you two" -> "youtube". That rewrote ordinary
     # sentences ("i didn't ask you to maximize it" -> "i didn't ask youtube
@@ -542,7 +554,8 @@ def normalize(text: str) -> str:
     if _DEVANAGARI.search(t):
         # Leave Hindi/Urdu text alone; it is handled by the model, not here.
         return t
-    t = _FILLERS.sub(" ", t)
+    t = _SOFT_FILLERS.sub(" ", _FILLERS.sub(" ", t))
+    t = re.sub(r"(?:\s*,){2,}", ",", t)  # what a filler between commas leaves ("bring, uh, claude")
     # Repair mangled app names. Longest key first, and each word is replaced at
     # most once: an unguarded pass turned "you tube" into "yoyoutube" because
     # "you to" also matched inside the result.
@@ -652,6 +665,54 @@ def _transcribe_local(audio: np.ndarray) -> str:
     return " ".join(p.text.strip() for p in parts).strip()
 
 
+def _quick_words(audio: np.ndarray) -> str:
+    """The first words of a short clip, on this PC only. The model is given just the clip, not the 30 s of silence
+    it normally pads to: 0.15 s instead of 2 s, the same words."""
+    import ctranslate2
+    from faster_whisper.tokenizer import Tokenizer
+
+    model = _load_stt()
+    size = RATE * (2 if len(audio) <= RATE * 2 else 3)
+    clip = np.zeros(size, dtype=np.float32)
+    clip[:min(size, len(audio))] = audio[:size].astype(np.float32) / 32768.0
+    frames = np.ascontiguousarray(model.feature_extractor(clip)[None, :, :size // 160].astype(np.float32))
+    words = Tokenizer(model.hf_tokenizer, model.model.is_multilingual, task="transcribe", language="en")
+    prompt = model.get_prompt(words, words.encode(" Jarvis."), without_timestamps=True)
+    out = model.model.generate(model.model.encode(ctranslate2.StorageView.from_array(frames)), [prompt], beam_size=1,
+                               max_length=len(prompt) + 16)[0]
+    return words.decode(out.sequences_ids[0]).strip()
+
+
+def _since_silence(blocks: list) -> list:
+    """The end of `blocks` from where this speech began (a pause inside a phrase is part of it), with a little before."""
+    start, quiet = len(blocks), 0
+    for i in range(len(blocks) - 1, -1, -1):
+        if _rms(blocks[i]) > SILENCE_RMS:
+            start, quiet = i, 0
+        else:
+            quiet += 1
+            if quiet > 4:
+                break
+    return blocks[max(0, start - 2):]
+
+
+def _hear_name(stream, blocks: list):
+    """Somebody is speaking. Listen on, and as soon as it is clear that Jarvis is being called return what was said so
+    far, while they are still talking. None when it is not for Jarvis. Nothing is uploaded here."""
+    parts, quiet, checked = list(blocks), 0, 0
+    while True:
+        enough = len(parts) >= 13 and len(parts) - checked >= 6  # a look after ~1 s of it, then every ~0.5 s
+        if enough or quiet >= 5:
+            checked = len(parts)
+            if _called_by_name(_quick_words(np.concatenate(parts))):
+                return np.concatenate(parts)
+            if quiet >= 5 or len(parts) >= 30:  # it is over, or it did not begin with the name
+                return None
+        block = stream.read(BLOCK)[0][:, 0]
+        parts.append(block)
+        quiet = quiet + 1 if _rms(block) < SILENCE_RMS * 1.5 else 0
+
+
 def _called_by_name(text: str) -> bool:
     """'Jarvis, can you...', 'Hey Jarvis, wake up...': its name within the first words."""
     return bool(_NAME_RE.match(text or ""))
@@ -682,7 +743,7 @@ def transcribe(audio: np.ndarray) -> str:
         # gana" and Whisper duly invented "vote, skip, pause, volume, pause,
         # volume." when it was fed music. A prompt must never contain the very
         # command words we are trying to detect.
-        initial_prompt="Jarvis, Notepad, Spotify, WhatsApp, Chrome, Calculator, YouTube.",
+        initial_prompt="Jarvis, Notepad, Spotify, WhatsApp, Chrome, Calculator, YouTube, Payphone, Maroon 5, One Direction, Khasara, Murtaza Qizilbash.",
     )
     parts = list(model.transcribe(arr, **kwargs)[0])
     text = _plausible(" ".join(s.text.strip() for s in parts).strip())
@@ -721,8 +782,9 @@ FLAT_BLOCKS = 25             # ~2 s of unchanging loudness = background audio
 # read like a finished request; after "open chrome and" (or any connector) it
 # keeps listening through the pause instead of acting on half a sentence.
 EARLY_QUIET = 4      # 0.32 s - one word may be the start of a longer sentence
-QUIET_DONE = 6       # 0.48 s — AssemblyAI marked the segment final AND words look complete
-QUIET_SHORT = 9      # 0.72 s — words look like a finished request (unfinished ones wait QUIET_LONG)
+# A wrong guess costs little: when they go on speaking before Jarvis has said anything, both halves become one request.
+QUIET_DONE = 4       # 0.32 s — AssemblyAI marked the segment final AND words look complete
+QUIET_SHORT = 7      # 0.56 s — words look like a finished request (unfinished ones wait QUIET_LONG)
 QUIET_LONG = 36      # 2.88 s — mid-sentence pause, give the speaker time to continue
 QUIET_BLANK = 14     # 1.12 s — speech-level audio but no words recognised yet
 
@@ -937,7 +999,7 @@ def _dg_stream():
 
 
 def _capture_live(stream, first=None, wait_blocks: int = 100, allow_early: bool = True,
-                  quiet_short: int = None, quiet_long: int = None, quiet_done: int = None) -> str:
+                  quiet_short: int = None, quiet_long: int = None, quiet_done: int = None, on_words=None) -> str:
     """Stream audio to AssemblyAI's websocket while recording.
 
     Interim transcripts arrive while you speak; argument-free quick commands
@@ -995,6 +1057,8 @@ def _capture_live(stream, first=None, wait_blocks: int = 100, allow_early: bool 
             # is not a finished request, so a pause there waits up to 2.4 s
             # for the rest instead of firing a command on half a sentence.
             said = strip_wake((state["final"] + " " + state["interim"]).strip())
+            if on_words is not None and said:  # computer use mode's head start: it never ends the listening
+                on_words(said, state.get("conf"), parts)
             complete = _looks_complete(said)
             if complete and (quiet >= qs or (state["done"] and quiet >= qd)):
                 break
@@ -1062,7 +1126,7 @@ def _capture_live(stream, first=None, wait_blocks: int = 100, allow_early: bool 
     # Live AssemblyAI heard nothing at all. Only a SHORT clip gets a Whisper
     # second opinion; a long recording is background audio and Whisper
     # hallucinates on it ("Thank you for watching." made Jarvis reply
-    # "You're welcome, the user." after 12.9 s of "speech").
+    # "You're welcome, Sam." after 12.9 s of "speech").
     audio = np.concatenate(parts) if parts else np.zeros(0, dtype=np.int16)
     if len(audio) > RATE * 4:
         return ""
@@ -1070,15 +1134,38 @@ def _capture_live(stream, first=None, wait_blocks: int = 100, allow_early: bool 
 
 
 def capture_command(stream, first=None, wait_blocks: int = 100, allow_early: bool = True,
-                    quiet_short: int = None, quiet_long: int = None, quiet_done: int = None) -> str:
+                    quiet_short: int = None, quiet_long: int = None, quiet_done: int = None, on_words=None) -> str:
     """Live streaming STT when AssemblyAI is configured, batch Whisper otherwise."""
     if getattr(config, "STT_ENGINE", "assemblyai") == "assemblyai" and config.ASSEMBLYAI_API_KEY:
         try:
             return _capture_live(stream, first, wait_blocks, allow_early=allow_early,
-                                 quiet_short=quiet_short, quiet_long=quiet_long, quiet_done=quiet_done)
+                                 quiet_short=quiet_short, quiet_long=quiet_long, quiet_done=quiet_done, on_words=on_words)
         except Exception as exc:
             print(f"  (live stt failed, using batch: {str(exc)[:60]})")
     return _capture_batch(stream, first, wait_blocks)
+
+
+def _quietly(job) -> None:
+    try:
+        job()
+    except Exception:
+        pass
+
+
+def _head_start():
+    """What to call with the words as they come, only for a new request."""
+    if not jmode.is_computer():
+        begun = []
+
+        def warm(said, conf, parts):
+            """While they are still speaking: wake the memory model and the line to the AI (both go cold when unused)."""
+            if not begun and len(said.split()) >= 2:
+                begun.append(1)
+                for job in (lambda: memory.recall_text(said, k=8, episodes=False), router.warm):
+                    threading.Thread(target=_quietly, args=(job,), daemon=True).start()
+        return warm
+    from . import cu
+    return cu.HEAD_START.listener()
 
 
 # ---------------------------------------------------------------- listen while working
@@ -1107,6 +1194,16 @@ class _WorkMic:
             return self.stream.read(n)
 
 
+_HEARING = threading.Event()  # the owner is saying something while Jarvis works
+
+
+def _let_finish() -> None:
+    """An answer that is ready while the owner is speaking waits until they have finished."""
+    end = time.time() + 8  # a television must not hold it back for ever
+    while _HEARING.is_set() and time.time() < end and not cancel.requested():
+        time.sleep(0.03)
+
+
 def _listen_during_work(s, worker, monitor):
     """Keep listening while `worker` runs the request.
 
@@ -1115,7 +1212,9 @@ def _listen_during_work(s, worker, monitor):
     """
     mic = _WorkMic(s)
     loud: list = []
+    started, began = time.time(), 0.0
     while worker.is_alive() and not _BARGED.is_set():
+        _HEARING.clear()  # what was heard last is dealt with: an answer may be spoken
         if _SPEAKING:
             loud = []
             time.sleep(0.05)
@@ -1123,12 +1222,14 @@ def _listen_during_work(s, worker, monitor):
         try:
             block, _ = mic.read(BLOCK)
             block = block[:, 0]
-            if time.time() - _LAST_SPOKE_TS < 0.8 or _rms(block) <= FOLLOW_RMS:  # echo tail / quiet
+            if time.time() - _LAST_SPOKE_TS < ECHO_TAIL_S or _rms(block) <= FOLLOW_RMS:  # echo tail / quiet
                 loud = []
                 continue
             loud.append(block)
             if len(loud) < 2:
+                began = time.time()
                 continue
+            _HEARING.set()
             text = strip_wake(capture_command(mic, first=np.concatenate(loud), wait_blocks=30))
             loud = []
             # only real speech from the owner may interrupt the task
@@ -1158,7 +1259,9 @@ def _listen_during_work(s, worker, monitor):
             print(f"  (heard while working, kept going: {text!r})")
             continue
         cancel.request()
-        return ("new", text)
+        # they had not finished: it began within a moment of the first half, before Jarvis said anything
+        return ("more" if began - started < 1.2 and _LAST_SPOKE_TS < started else "new", text)
+    _HEARING.clear()
     return None
 
 
@@ -1199,6 +1302,18 @@ def _is_filler(words: str) -> bool:
     return bool(w) and len(w) <= 3 and all(x in _MIDTASK_FILLERS for x in w)
 
 
+_ACK_WORDS = {"i", "see", "oh", "ok", "okay", "cool", "nice", "great", "right", "yeah", "hmm", "mm", "ah", "alright", "got",
+              "it", "good", "perfect", "awesome", "wow", "interesting", "fine"}
+
+
+def _is_ack(text: str, history: list) -> bool:
+    """"I see, I see.", "okay cool": nothing was asked. (After a question from Jarvis it is an answer.)
+    In computer use mode such words made Jarvis click around in the window in front."""
+    words = re.findall(r"[a-z']+", (text or "").lower())
+    last = next((str(m.get("content") or "") for m in reversed(history) if m.get("role") == "assistant"), "")
+    return 0 < len(words) <= 6 and all(w in _ACK_WORDS for w in words) and "?" not in text and "?" not in last
+
+
 def _sounds_unfinished(text: str) -> bool:
     return bool(text.strip()) and not _looks_complete(text)
 
@@ -1209,7 +1324,7 @@ _QUIET = threading.Event()
 _QUIET_RE = re.compile(
     r"\b(?:shut up|be quiet|stay quiet|keep quiet|be silent|stay silent|keep silent|go silent|silent mode|quiet mode"
     r"|stop talking|stop speaking|stop listening|stop answering|stop replying|(?:do not|don'?t) (?:speak|talk|answer|reply)"
-    r"|(?:just )?let me (?:speak|talk)|go to sleep|hush)\b", re.I)
+    r"|(?:just )?let me (?:speak|talk)|go to sleep|hush)\b(?!\s+(?:to|with)\s+(?!me\b))", re.I)  # "don't reply to that email" is not that
 
 
 def _is_quiet_request(text: str) -> bool:
@@ -1284,7 +1399,7 @@ def _is_dictation_stop(text: str) -> bool:
     words = re.findall(r"[a-z']+", (text or "").lower())
     if not words:
         return False
-    core = [w for w in words if w not in ("hey", "ok", "okay", "jarvis", "please", "uh", "um", "so", "and", "just", "bro")]
+    core = [w for w in words if w not in ("hey", "ok", "okay", "jarvis", "please", "uh", "um", "so", "and", "just", "sam", "bro")]
     if not core:
         return False
     joined = " ".join(core)
@@ -1319,7 +1434,7 @@ def _dictation_target(text: str = "") -> str:
 
     Priority: a named app ("in the word document", "in whatsapp", "in
     chrome"), then the window Jarvis last acted on, then the window in front
-    unless it is Jarvis's own console/CodeEditor, then any open Word/Notepad.
+    unless it is Jarvis's own console/WorkBuddy, then any open Word/Notepad.
     Returns the window title, or "" when there is nothing sensible to type in.
     """
     from . import desktop
@@ -1367,7 +1482,7 @@ def _dictation_target(text: str = "") -> str:
         pass
     try:
         _hwnd, fg_title = desktop._fg_info()
-        if fg_title and not re.search(r"codeeditor|cmd\.exe|powershell|windows terminal|command prompt|jarvis|conhost", fg_title, re.I):
+        if fg_title and not re.search(r"workbuddy|cmd\.exe|powershell|windows terminal|command prompt|jarvis|conhost", fg_title, re.I):
             return fg_title
     except Exception:
         pass
@@ -1384,6 +1499,45 @@ def _short_app(title: str) -> str:
         if name.lower() in t.lower():
             return name
     return t.split(" - ")[0][:30] or "the open window"
+
+
+def _until_front(hwnd: int) -> bool:
+    from . import desktop
+
+    end = time.time() + 1.0  # a slow laptop needs a moment to bring it forward
+    while desktop._fg_info()[0] != hwnd:
+        if time.time() > end:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def put_phrase(text: str, pid: str, hwnd: int, keys: str = "") -> str:
+    """Type a dictated phrase (or press `keys`) in the chosen window; what went wrong, or ''."""
+    from . import desktop
+
+    # Keep the chosen window in front: if focus wandered (a notification,
+    # a click, Jarvis's own speech), bring it back before pasting.
+    if pid:
+        try:
+            if desktop._find_window(pid) is None:
+                return "the window was closed"
+            if hwnd and desktop._fg_info()[0] != hwnd:
+                desktop.focus_window(pid)
+                time.sleep(0.12)
+        except Exception:
+            pass
+    if hwnd and not _until_front(hwnd):
+        return "another window is in the way"  # never type into a window that was not chosen
+    for combo in keys.split():
+        desktop.press_keys(combo)
+    if keys:
+        return ""
+    out = desktop.type_text(text, force=True)
+    if out.startswith("ERROR"):
+        time.sleep(0.35)
+        out = desktop.type_text(text, force=True)
+    return f"it could not be typed ({out[:80]})" if out.startswith("ERROR") else ""
 
 
 def _dictate(stream, monitor=None, target: str = "", max_seconds: float = 900.0) -> int:
@@ -1429,25 +1583,12 @@ def _dictate(stream, monitor=None, target: str = "", max_seconds: float = 900.0)
             break
         if _is_echo(text):
             continue
-        # Keep the chosen window in front: if focus wandered (a notification,
-        # a click, Jarvis's own speech), bring it back before pasting.
-        if tgt_pid:
-            try:
-                w2 = desktop._find_window(tgt_pid)
-                if w2 is None:
-                    print("  [dictation] target window closed — stopping")
-                    break
-                if tgt_hwnd and desktop._fg_info()[0] != tgt_hwnd:
-                    desktop.focus_window(tgt_pid)
-                    time.sleep(0.12)
-            except Exception:
-                pass
-        out = desktop.type_text(text + " ", force=True)
-        if out.startswith("ERROR"):
-            time.sleep(0.35)
-            out = desktop.type_text(text + " ", force=True)
-        if out.startswith("ERROR"):
-            print(f"  [dictation] type failed: {out[:80]}")
+        if voice_id.active() and not voice_id.is_owner(_LAST_AUDIO):
+            print("  [dictation] skipped: not the owner's voice")
+            continue
+        wrong = put_phrase(text + " ", tgt_pid, tgt_hwnd)
+        if wrong:
+            print(f"  [dictation] stopped: {wrong}")
             say("I couldn't type that.", monitor=None)
             break
         typed += 1
@@ -1710,7 +1851,7 @@ _WIN_APPS = {
     "chrome": "Chrome", "notepad": "Notepad", "note pad": "Notepad", "spotify": "Spotify",
     "file explorer": "File Explorer", "explorer": "File Explorer", "calculator": "Calculator",
     "whatsapp": "WhatsApp", "edge": "Edge", "outlook": "Outlook", "visual studio code": "Visual Studio Code",
-    "codeeditor": "CodeEditor AI", "claude": "Claude",
+    "workbuddy": "WorkBuddy AI", "claude": "Claude",
 }
 
 
@@ -1906,8 +2047,18 @@ _MODE_QUESTION_RE = re.compile(r"^(?:what|whats|what's|is|how|why|does|do|are|wh
 _IN_WORK_MODE_RE = re.compile(r"\b(?:in|with|using|on)\s+(?:the\s+)?work(?:ing)?\s+mode\b")
 
 
+# "computer use mode", also as speech recognition writes it ("computer-use mode", "computer used mode")
+_CU_MODE = r"computer(?:[\s-]+us(?:e|ed|er|ing|age))?\s+mode"
+_CU_OFF_RE = re.compile(r"\b(?:exit|leave|stop|disable|end|quit|close|(?:turn|switch)\s+off|(?:get|go)\s+out\s+of)\s+(?:the\s+)?"
+                        + _CU_MODE + r"|\b" + _CU_MODE + r"\s+off\b")
+# the whole utterance is about the mode: "draw a house in computer use mode" is a task, not a switch
+_CU_ON_RE = re.compile(r"(?:(?:please|now|ok|okay)\s+)*(?:(?:switch|turn|go|change|move|put|get)\s+(?:me\s+|yourself\s+)?"
+                       r"(?:back\s+)?(?:on\s+|in\s*to\s+|in\s+|to\s+)?|(?:enter|start|enable|activate|use)\s+)?(?:the\s+|your\s+)?"
+                       + _CU_MODE + r"(?:\s+(?:on|first|now|please))*")
+
+
 def _mode_request(core: str):
-    """'work' / 'fast' for a short command that switches the mode, in any wording
+    """'work' / 'computer' / 'fast' for a short command that switches the mode, in any wording
     ("switch to work mode first", "turn on work mode please"); 'work+task' for a
     request that asks for work mode inside it; None otherwise. Questions about the
     mode ("is work mode on?") switch nothing."""
@@ -1917,6 +2068,10 @@ def _mode_request(core: str):
         return "fast"
     if _MODE_QUESTION_RE.match(core):
         return None
+    if _CU_ON_RE.fullmatch(core):
+        return "computer"
+    if len(core.split()) <= 8 and _CU_OFF_RE.search(core) and not re.search(r"n't\b|\b(?:not|never|dont)\b", core):
+        return "fast"
     words = core.split()
     if len(words) <= 8:
         if _WORK_OFF_RE.search(core):
@@ -1948,11 +2103,18 @@ def quick_answer(text: str):
             return "Scrolled up." if req[0] else "Scrolled down."
     if re.fullmatch(r"(?:stop|stop it|stop scrolling|enough|ruko|bas)", _core(low)) and stop_scrolling():
         return "Stopped."
+    skill = jmode.skill_asked(low)
+    if skill and len(skill[1].split()) < 2:
+        return jmode.set_skill(skill[0])
     mode = _mode_request(_core(low))
     if mode == "work":
         jmode.set_session("work")
         print("  [mode] work")
         return "Work mode on."
+    if mode == "computer":
+        jmode.set_session("computer")
+        print("  [mode] computer use")
+        return "Computer use mode on."
     if mode == "fast":
         jmode.set_session("fast")
         print("  [mode] fast")
@@ -2064,6 +2226,10 @@ def quick_answer(text: str):
     if kind == "open":
         app = m.group("app").strip()
         if app in _APPS:
+            if jmode.is_computer():
+                from . import cu
+                if cu.HEAD_START.opened(app):  # already open: it was opened while they were speaking
+                    return f"Opening {app}."
             out = desktop.open_app(_APPS[app])
             return None if out.startswith(("ERROR", "FAILED")) else f"Opening {app}."
         # the user's own browser, not Jarvis's separate debugging profile
@@ -2101,6 +2267,8 @@ def _announce_pending(follow_until: float, monitor=None) -> bool:
     return True
 
 
+HOLD_ON_S = 2.6
+_HOLD_ON = itertools.cycle(("Let me check.", "One moment.", "Looking into it."))
 STOP = threading.Event()  # the app turning voice off
 EXTRA_WORK = None         # the app's queue, run when the loop is idle (it includes the WhatsApp chat)
 CHAT = True               # whether the loop starts the WhatsApp chat
@@ -2146,6 +2314,8 @@ def run(stream=None, once: bool = False) -> None:
             print(f"you> {text}")
             # "stop" is stop on every path (spoken over Jarvis too), never play/pause.
             if _STOP_RE.match(text.strip()):
+                from . import reminders
+                reminders.hush()  # an alarm that is ringing
                 if stop_scrolling():
                     print("  [scroll stopped]")
                 say("Okay.", monitor=monitor)
@@ -2159,9 +2329,12 @@ def run(stream=None, once: bool = False) -> None:
             if _is_echo(text):
                 print("  (ignored: that was Jarvis's own voice)")
                 return None
-            # Speaker verification: when enrolled, only the user's voice commands Jarvis.
+            # Speaker verification: when enrolled, only the owner's voice commands Jarvis.
             if voice_id.active() and not voice_id.is_owner(_LAST_AUDIO):
                 print("  (ignored: not the owner's voice)")
+                return None
+            if _is_ack(text, history):
+                print("  (nothing was asked)")
                 return None
             # Dictation mode: "type what I say" / "start dictation". Every
             # phrase is typed into the chosen window until "stop dictation".
@@ -2197,6 +2370,15 @@ def run(stream=None, once: bool = False) -> None:
             # Low-confidence transcript: do NOT regex-match it and do NOT let
             # the model treat it as certain. Hand the uncertainty to the model,
             # which can ask instead of guessing.
+            skill = jmode.skill_asked(text)
+            if skill and len(skill[1].split()) >= 2:  # "turn on finance mode and look up Tencent"
+                print(f"  [mode] {jmode.set_skill(skill[0])}")
+                text = skill[1]
+            wanted = jmode.asked(text)
+            if wanted and len(wanted[1].split()) >= 2:  # "turn on computer mode and open my documents"
+                jmode.set_session(wanted[0])
+                print(f"  [mode] {wanted[0]}")
+                text = wanted[1]
             unsure = _low_confidence() and len(text.split()) >= 2 and not _early_ok(text)
             t_stt = time.perf_counter()
             quick = None if unsure else quick_answer(text)
@@ -2236,10 +2418,12 @@ def run(stream=None, once: bool = False) -> None:
                 print("  [low-confidence transcript — letting the model resolve it]")
             history.append(user_msg)
             spoken = {"done": False, "first": None, "play": 0.0, "barge": None, "beeped": False}
+            talking = threading.Lock()  # one voice at a time
             # an everyday action (open, close, switch, play, search...) that worked is not narrated
             quiet_action = not jmode.is_work() and _is_action_command(text)
 
             def _speak(sentence: str) -> None:
+                _let_finish()
                 if spoken["barge"] is not None or cancel.requested():
                     return  # the user already took the floor - don't speak the rest
                 if spoken["first"] is None:
@@ -2262,8 +2446,9 @@ def run(stream=None, once: bool = False) -> None:
                         pass
                     return
                 print(f"  [say] {sentence[:80]}")
-                _t_play = time.perf_counter()
-                _r = say(sentence, monitor=monitor)
+                with talking:
+                    _t_play = time.perf_counter()
+                    _r = say(sentence, monitor=monitor)
                 spoken["play"] += time.perf_counter() - _t_play
                 if _r is not None:
                     spoken["barge"] = _r
@@ -2271,12 +2456,24 @@ def run(stream=None, once: bool = False) -> None:
 
             result: dict = {}
 
+            def _hold_on() -> None:
+                """A question that takes a while: one short word, so the silence is not a puzzle."""
+                if (spoken["first"] is None and worker.is_alive() and not cancel.requested() and not _SPEAKING
+                        and not _HEARING.is_set() and talking.acquire(blocking=False)):
+                    try:
+                        print("  [say] (still working)")
+                        if say(next(_HOLD_ON), monitor=monitor) is not None:
+                            cancel.request()
+                    finally:
+                        talking.release()
+
             def _work() -> None:
                 from . import desktop, latency
 
                 desktop.init_thread()
                 try:
-                    result["answer"] = brain.ask(history, on_event=_on_event, confirm=confirm, voice=True, quick_return=True, speak=_speak)
+                    result["answer"] = brain.ask(history, on_event=_on_event, confirm=confirm, voice=True, quick_return=True, speak=_speak,
+                                                 mode=jmode.current())
                 except Exception as exc:  # never let one bad turn kill the always-on loop
                     result["answer"] = f"Sorry, something went wrong: {str(exc)[:100]}"
                     print(f"  [error] {exc!r}")
@@ -2286,7 +2483,12 @@ def run(stream=None, once: bool = False) -> None:
             worker = threading.Thread(target=_work, daemon=True)
             _BARGED.clear()
             worker.start()
+            waiting = threading.Timer(HOLD_ON_S, _hold_on)
+            waiting.daemon = True
+            if not quiet_action:
+                waiting.start()
             interrupt = _listen_during_work(s, worker, monitor)
+            waiting.cancel()
             worker.join(timeout=30)
             if worker.is_alive():
                 # a cancelled task stops after its current step; wait for that, so it
@@ -2329,7 +2531,7 @@ def run(stream=None, once: bool = False) -> None:
                     print("  [mode] work - redoing the request in work mode")
                     say("Work mode on.", monitor=monitor, barge_in=False)
                     return text
-                if _sounds_unfinished(text):  # "...because I think" + "it keeps failing": one request
+                if kind == "more" or _sounds_unfinished(text):  # "...because I think" + "it keeps failing": one request
                     print("  [joined with the unfinished request]")
                     return text.rstrip(" ,") + " " + heard_text
                 print("  [new request - previous task stopped]")
@@ -2351,6 +2553,11 @@ def run(stream=None, once: bool = False) -> None:
                 return None
             return say(answer, monitor=monitor)
 
+        # the last ~1.6 s of audio: the wake word fires a few hundred ms AFTER
+        # "Jarvis" ends, so the first words of "Hey Jarvis, minimize claude and
+        # ..." were already inside the blocks it consumed ("claude and ...")
+        recent = deque(maxlen=WAKE_PREROLL_BLOCKS)
+
         def conversation(text: str, t0: float) -> bool:
             """Handle a command and anything spoken over the answer. True = keep going."""
             global _LAST_AUDIO
@@ -2369,7 +2576,8 @@ def run(stream=None, once: bool = False) -> None:
                     say("Okay.", barge_in=False)
                     break
                 heard = handle(said, t1)
-            _drain(s, 3)
+            _drain(s, 1)
+            recent.clear()  # from before the answer
             try:
                 oww.reset()
             except Exception:
@@ -2394,12 +2602,9 @@ def run(stream=None, once: bool = False) -> None:
         conversing = False
         loud_blocks = 0
         idle_loud = 0  # speech while the conversation is closed: is Jarvis being called by name?
+        not_for_us = False  # ...it was not: wait for a pause before listening for the name again
+        hush = 0
         glitches = 0  # mic reads that failed in a row
-        # the last ~1 s of audio: the wake word fires a few hundred ms AFTER
-        # "Jarvis" ends, so the first words of "Hey Jarvis, minimize claude and
-        # ..." were already inside the blocks it consumed ("claude and ...")
-        from collections import deque
-        recent = deque(maxlen=WAKE_PREROLL_BLOCKS)
         chat_history: list = []  # the WhatsApp conversation with the owner (kept apart from the spoken one)
         if CHAT:
             wa_chat.start()
@@ -2481,7 +2686,7 @@ def run(stream=None, once: bool = False) -> None:
                 if pre is not None:
                     print("  [wake] speech continues — listening straight away")
                     # replay the pre-roll too: strip_wake removes "hey jarvis"
-                    text = strip_wake(capture_command(s, first=np.concatenate(list(recent) + [pre])))
+                    text = strip_wake(capture_command(s, first=np.concatenate(list(recent) + [pre]), on_words=_head_start()))
                 else:
                     beep()
                     # A spoken "Yes?" tells you it is listening, so you know when to
@@ -2496,7 +2701,7 @@ def run(stream=None, once: bool = False) -> None:
                     # ("Hey Jarvis, what time is it?") — strip it; if only the wake
                     # phrase was heard, keep listening instead of answering "Hey!".
                     for _attempt in range(2):
-                        text = strip_wake(capture_command(s))
+                        text = strip_wake(capture_command(s, on_words=_head_start()))
                         if text:
                             break
                 if not text:
@@ -2520,21 +2725,26 @@ def run(stream=None, once: bool = False) -> None:
             # "Hey Jarvis, wake up, daddy's home". Heard on this PC only; uploaded only once it is for Jarvis.
             if not (follow_until and time.time() < follow_until):
                 idle_loud = idle_loud + 1 if level > FOLLOW_RMS else 0
-                if idle_loud >= 3 and time.time() - _LAST_SPOKE_TS > 0.8:
+                hush = 0 if level > SPEECH_RMS else hush + 1
+                if hush >= 4:
+                    not_for_us = False
+                if idle_loud >= 2 and not not_for_us and time.time() - _LAST_SPOKE_TS > 0.8:
                     idle_loud = 0
-                    audio = record_sentence(s, first=np.concatenate(list(recent)[-8:]))
-                    heard = _transcribe_local(audio)
-                    if not _called_by_name(heard):
+                    called = _hear_name(s, _since_silence(list(recent)))
+                    recent.clear()
+                    if called is None:
+                        not_for_us, hush = True, 0
                         continue
-                    print(f"\n  [called by name] {heard!r}")
+                    print("\n  [called by name]")
                     t0 = time.perf_counter()
-                    full = transcribe(audio) or heard  # now it is for Jarvis: the best transcription
+                    # now it is for Jarvis: the live transcription hears the rest as it is said
+                    full = capture_command(s, first=called, on_words=_head_start())
                     text = strip_wake(_NAME_RE.sub("", full, count=1)).strip(" ,.")
                     if not text:
                         beep()
                         say("Yes?", barge_in=False)
                         _drain(s, 3)
-                        text = strip_wake(capture_command(s))
+                        text = strip_wake(capture_command(s, on_words=_head_start()))
                     if not text:
                         continue
                     if not converse(text, t0):
@@ -2557,7 +2767,7 @@ def run(stream=None, once: bool = False) -> None:
             # is still speaking, and not in the echo tail right after it — this
             # is what used to fire on music and transcribe "headphone." / "love.".
             if (follow_until and time.time() < follow_until and conversing
-                    and loud_blocks >= 2 and time.time() - _LAST_SPOKE_TS > 0.8):
+                    and loud_blocks >= 2 and time.time() - _LAST_SPOKE_TS > ECHO_TAIL_S):
                 loud_blocks = 0
                 print("\n  [follow-up]")
                 t0 = time.perf_counter()
@@ -2565,9 +2775,12 @@ def run(stream=None, once: bool = False) -> None:
                     oww.reset()
                 except Exception:
                     pass
-                heard_text = capture_command(s, first=block[:, 0], wait_blocks=30)
+                # from where they began: an answer that comes at once must not lose its first words
+                heard_text = capture_command(s, first=np.concatenate(_since_silence(list(recent))), wait_blocks=30,
+                                             on_words=_head_start())
+                recent.clear()
                 text = strip_wake(heard_text)
-                if text and _is_echo(text):
+                if text and (_is_echo(text) or _echo_word(text, t0)):
                     continue
                 if not text:
                     if "jarvis" in heard_text.lower():

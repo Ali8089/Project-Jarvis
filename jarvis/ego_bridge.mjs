@@ -40,7 +40,7 @@ const READ_TEXT = `(() => {
 })()`;
 
 const ops = {
-  async goto({ url, timeout }) { await page().goto(url, { timeout }); return "opened " + (await page().title()); },
+  async goto({ url, timeout, until }) { await page().goto(url, until ? { timeout, waitUntil: until } : { timeout }); return "opened " + (await page().title()); },
   async title() { return await page().title(); },
   async url() { return await page().url(); },
   async snapshot({ full }) { return await page().snapshot(full ? { scope: "full_page" } : undefined); },
@@ -63,7 +63,14 @@ const ops = {
     return "back";
   },
   async waitLoad({ state, timeout }) { await page().waitForLoadState(state || "domcontentloaded", { timeout }); return "loaded"; },
-  async waitText({ text, timeout }) { await page().waitForSelector("text=" + text, { timeout }); return "found"; },
+  async waitText({ text, timeout }) {  // the page's visible words: a selector stops at the first match, often a hidden one
+    const seen = `(document.body ? document.body.innerText : "").toLowerCase().includes(${JSON.stringify(text.toLowerCase())})`;
+    for (const end = Date.now() + timeout; ;) {
+      try { if (await page().evaluate(seen)) return "found"; } catch (e) { /* the page is changing */ }
+      if (Date.now() > end) throw new Error(`'${text}' did not show within ${timeout} ms`);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+  },
   async readText() { return await page().evaluate(READ_TEXT); },
   async upload({ sel, files, timeout }) {
     // a file <input> takes the files directly; a button that opens the file picker gets them through it
@@ -121,8 +128,8 @@ const ops = {
     }
     task = await claimTaskSpace(sp.name || sp.id);
     const tabs = await task.tabs();
-    const hit = tabs.find((t) => t.label && (t.title || "").toLowerCase().includes(want)) || tabs.find((t) => t.label);
-    if (!hit) throw new Error("no tab matching " + JSON.stringify(title));
+    const hit = tabs.find((t) => t.label && (t.title || "").toLowerCase().includes(want));
+    if (!hit) throw new Error("no tab matching " + JSON.stringify(title) + "; open: " + tabs.map((t) => t.title || "").join("; ").slice(0, 200));
     cur = hit.label;
     return "now working in your tab " + JSON.stringify(hit.title);
   },

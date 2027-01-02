@@ -24,6 +24,9 @@ lessons.ON = False  # no reviewer calls from tests
 from jarvis import workers
 from jarvis import reminders
 reminders.FILE = _TMP / "reminders.json"
+from jarvis import goals, link
+goals.FILE = _TMP / "goals.json"
+link.FILE = _TMP / "cloud.json"  # tests never reach the owner's cloud
 workers.DIR = _TMP / "workers"  # test requests are never kept or uploaded
 from jarvis import config as _config
 # shell scratch folder: inside the repo (temp folders live under AppData, which is private)

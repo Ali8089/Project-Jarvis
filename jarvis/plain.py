@@ -49,6 +49,11 @@ def _named(args: dict, *keys) -> str:
 _STEPS = {
     "web_search": lambda a: f"Searching the web for \u201c{_short(a.get('query'))}\u201d",
     "read_pdf": lambda a: "Reading a PDF",
+    "my_tool": lambda a: "Using one of my own tools",
+    "make_tool": lambda a: "Suggesting a new tool for you to approve",
+    "fix_own_code": lambda a: "Suggesting a fix for you to approve",
+    "read_own_code": lambda a: "Looking at my own code",
+    "read_page": lambda a: "Reading " + (urlparse(str(a.get("url", ""))).netloc.replace("www.", "") or "a web page"),
     "list_files": lambda a: "Looking through your files",
     "read_file": lambda a: "Reading " + (os.path.basename(_named(a, "path")) or "a file"),
     "ingest_file": lambda a: "Reading " + (os.path.basename(_named(a, "path")) or "a file"),

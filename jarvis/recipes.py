@@ -124,6 +124,14 @@ def lookup(text: str):
     return None
 
 
+def forget(text: str) -> None:
+    """Drop the saved routine for this request: it was not what the user wanted."""
+    items = load()
+    kept = [i for i in items if _norm(str(i.get("ask", ""))) != _norm(text)]
+    if len(kept) != len(items):
+        _save_all(kept)
+
+
 def save(ask: str, window: str, steps: list, answer: str = "", kind: str = "desktop") -> None:
     """Remember a plan that worked. Replaces any earlier recipe for the same ask.
 

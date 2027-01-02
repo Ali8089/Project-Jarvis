@@ -7,12 +7,14 @@ openwakeword
 faster-whisper
 piper-tts
 sounddevice
+pyaudiowpatch
 numpy
 python-pptx
 python-docx
 openpyxl
 pymupdf
 pypdf
+cryptography>=3.1
 ddgs
 langsmith
 lancedb

@@ -1,4 +1,4 @@
-"""Speaker verification: Jarvis answers only the user's voice.
+"""Speaker verification: Jarvis answers only the owner's voice.
 
 When enrolled, every utterance is compared with the owner's voiceprint and
 other voices (the TV, other people, Jarvis's own echo) are ignored.  Without
